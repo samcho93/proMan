@@ -330,8 +330,6 @@
           <div class="row-links">
             ${p.repoUrl ? `<a class="btn sm" href="${esc(p.repoUrl)}" target="_blank" rel="noopener noreferrer" data-stop>GitHub</a>` : ''}
             ${p.pagesUrl ? `<a class="btn sm" href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer" data-stop>웹페이지</a>` : ''}
-            <button class="btn sm" data-stop data-row-act="edit" title="등록 비밀번호로 수정">수정</button>
-            <button class="btn sm danger" data-stop data-row-act="del" title="등록 비밀번호로 삭제">삭제</button>
           </div>
           <div class="row-meta">${p.analysisStatus === 'done' ? '' : `<span class="badge ${st.c}">${st.t}</span> `}${fmtDate(p.createdAt)}</div>
         </div>
@@ -362,13 +360,6 @@
       };
       el.addEventListener('click', open);
       el.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(e); });
-      $$('[data-row-act]', el).forEach((b) => (b.onclick = (e) => {
-        e.stopPropagation();
-        const p = state.projects.find((x) => x.id === Number(el.dataset.id));
-        if (!p) return;
-        if (b.dataset.rowAct === 'del') doDelete(p, true);
-        else startEdit(p, true);
-      }));
     });
   }
 
@@ -414,6 +405,7 @@
 
   // ───────── 상세 ─────────
   async function openDetail(id, push = true) {
+    if (owner && owner.id !== id) owner = null; // 다른 프로젝트를 열면 잠금
     if (push) location.hash = `#/p/${id}`;
     openModal(`<div class="pad empty"><span class="spinner"></span> 불러오는 중…</div>`);
     let d;
@@ -459,12 +451,15 @@
       <div class="detail-foot">
         <span class="small muted">${p.fetchedAt ? `정보 수집: ${fmtDate(p.fetchedAt)}` : ''}${p.fetchError ? ` · <span title="${esc(p.fetchError)}">일부 정보를 가져오지 못함</span>` : ''}</span>
         <div class="inline">
+          ${ownerOf(p) ? `<span class="badge ok">🔓 등록자 확인됨</span>
           <button class="btn sm" id="dRefresh">${isSite ? '웹페이지 다시 가져오기' : 'README 다시 가져오기'}</button>
           <button class="btn sm" id="dEdit">수정</button>
           <button class="btn sm danger" id="dDelete">삭제</button>
+          <button class="btn sm" id="dLock">잠그기</button>`
+          : `<button class="btn sm" id="dOwner">🔒 등록자 관리 (수정·삭제)</button>`}
         </div>
       </div>`;
-    $$('[data-close]', $('#modal')).forEach((b) => (b.onclick = closeModal));
+    $$('[data-close]', $('#modal')).forEach((b) => (b.onclick = () => { owner = null; closeModal(); }));
     $$('.tab').forEach((b) => (b.onclick = async () => {
       if (b.dataset.tab === 'ai' && (p.analysisStatus === 'pending' || p.analysisStatus === 'running')) {
         try { const d = await api(`/api/projects/${p.id}`); p = d.project; queuePos = d.queuePosition; } catch {}
@@ -513,9 +508,14 @@
           sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals" title="웹페이지 미리보기"></iframe>`;
     }
 
-    $('#dEdit').onclick = () => startEdit(p);
-    $('#dDelete').onclick = () => doDelete(p);
-    $('#dRefresh').onclick = () => doRefresh(p);
+    if (ownerOf(p)) {
+      $('#dEdit').onclick = () => startEdit(p);
+      $('#dDelete').onclick = () => doDelete(p);
+      $('#dRefresh').onclick = () => doRefresh(p);
+      $('#dLock').onclick = () => { owner = null; drawDetail(p, tab, queuePos); };
+    } else {
+      $('#dOwner').onclick = () => unlockOwner(p, tab, queuePos);
+    }
   }
 
   // 마크다운 → 안전한 HTML (README 상대 링크/이미지를 GitHub 주소로 변환)
@@ -555,12 +555,31 @@
     return div.innerHTML;
   }
 
-  async function doDelete(p, fromList = false) {
-    const back = () => (fromList ? closeModal() : openDetail(p.id, false));
-    const pw = await askPassword('프로젝트 삭제', `"${p.title || p.repo}" (${p.name}) 을(를) 삭제합니다. 되돌릴 수 없습니다. 등록할 때 정한 비밀번호를 입력하세요.`);
-    if (pw === null) return back();
+  // 등록자 확인: 상세 화면에서 비밀번호를 맞게 입력하면 그 프로젝트에 한해 수정·삭제 버튼이 열린다
+  let owner = null; // { id, pw }
+  const ownerOf = (p) => (owner && owner.id === p.id ? owner.pw : null);
+  async function unlockOwner(p, tab, queuePos) {
+    const pw = await askPassword('등록자 확인', `"${p.title || p.repo}" (${p.name}) 을(를) 등록할 때 정한 비밀번호를 입력하세요. 확인되면 수정·삭제할 수 있습니다.`);
+    if (pw === null) return openDetail(p.id, false);
+    try {
+      await api(`/api/projects/${p.id}/verify`, { method: 'POST', body: { password: pw } });
+      owner = { id: p.id, pw };
+      toast('등록자로 확인되었습니다.');
+    } catch (e) {
+      if (e instanceof ServerDownError) return;
+      toast(e.message, true);
+    }
+    openDetail(p.id, false);
+  }
+
+  async function doDelete(p) {
+    const pw = ownerOf(p);
+    if (!pw) return openDetail(p.id, false);
+    if (!confirm(`"${p.title || p.repo}" (${p.name}) 을(를) 삭제할까요? 되돌릴 수 없습니다.`)) return;
+    const back = () => openDetail(p.id, false);
     try {
       await api(`/api/projects/${p.id}`, { method: 'DELETE', body: { password: pw } });
+      owner = null;
       closeModal();
       toast('삭제되었습니다.');
       await loadProjects();
@@ -573,8 +592,8 @@
   }
 
   async function doRefresh(p) {
-    const pw = await askPassword('정보 다시 가져오기', '최신 README·웹페이지 정보를 다시 가져오고 AI 분석을 새로 합니다. 등록 비밀번호를 입력하세요.');
-    if (pw === null) return openDetail(p.id, false);
+    const pw = ownerOf(p);
+    if (!pw) return openDetail(p.id, false);
     openModal(`<div class="pad empty"><span class="spinner"></span> 최신 정보를 가져오는 중…</div>`);
     try {
       const d = await api(`/api/projects/${p.id}/refresh`, { method: 'POST', body: { password: pw } });
@@ -590,20 +609,10 @@
   }
 
   let editing = null; // { project, password }
-  async function startEdit(p, fromList = false) {
-    const back = () => (fromList ? closeModal() : openDetail(p.id, false));
-    let pw = '';
-    {
-      pw = await askPassword('프로젝트 수정', '등록할 때 정한 비밀번호를 입력하세요.');
-      if (pw === null) return back();
-      try {
-        await api(`/api/projects/${p.id}/verify`, { method: 'POST', body: { password: pw } });
-      } catch (e) {
-        if (e instanceof ServerDownError) return;
-        toast(e.message, true);
-        return back();
-      }
-    }
+  async function startEdit(p) {
+    const pw = ownerOf(p);
+    if (!pw) return openDetail(p.id, false);
+    owner = null;
     editing = { project: p, password: pw };
     closeModal();
     location.hash = '#/register';
