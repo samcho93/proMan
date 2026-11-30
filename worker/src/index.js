@@ -4,7 +4,7 @@ import { parseGithubUrl, collectRepoData, GithubError } from './github.js';
 import { buildPrompt, parseResult } from './prompt.js';
 import { hashPassword, verifyPassword, randomToken, safeEqual } from './crypto.js';
 
-const VERSION = '2.1.0';
+const VERSION = '2.2.0';
 const BRIDGE_ONLINE_MS = 45_000; // 브리지가 이 시간 안에 접속했으면 "연결됨"
 const BRIDGE_SEEN_WRITE_MS = 15_000; // 접속 시각 기록 간격 (D1 쓰기 절약)
 const LEASE_MS = 10 * 60_000; // 분석 작업 임대 시간 (브리지가 죽으면 다시 대기열로)
@@ -187,7 +187,7 @@ function validateInput(b, { requirePassword }) {
   if (!url) return { error: '깃허브 주소를 입력하세요.' };
   const parsed = parseGithubUrl(url);
   if (!parsed)
-    return { error: '깃허브 저장소(https://github.com/아이디/저장소) 또는 깃허브 페이지(https://아이디.github.io/...) 주소만 등록할 수 있습니다.' };
+    return { error: '올바른 웹 주소(https://...)를 입력하세요. 깃허브 저장소·깃허브 페이지·일반 웹사이트 모두 가능합니다. (localhost, IP 주소는 불가)' };
   if (!field) return { error: '분야를 입력하세요.' };
   if (!summary) return { error: '요약을 입력하세요.' };
   if ((requirePassword || password) && (password.length < 4 || password.length > 64))

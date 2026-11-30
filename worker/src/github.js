@@ -48,6 +48,13 @@ export function parseGithubUrl(input) {
     const pagesUrl = `https://${host}${u.pathname}`;
     return { type: 'pages', owner, repo, url: pagesUrl, pagesUrl, rootRepo };
   }
+
+  // 그 밖의 공개 웹사이트 (Vercel, Netlify, Notion, 개인 도메인 등)
+  if ((u.protocol === 'https:' || u.protocol === 'http:') && host.includes('.') && isSafeHost(host) && !u.username && !u.password) {
+    u.hash = '';
+    const url = u.href;
+    return { type: 'site', owner: null, repo: null, url, pagesUrl: url, rootRepo: null, host: host.replace(/^www\./, '') };
+  }
   return null;
 }
 
@@ -111,7 +118,29 @@ export function htmlToText(html) {
   )
     .replace(/\s+/g, ' ')
     .trim();
-  return { title, desc, text: text.slice(0, 6000) };
+  // 사용 기술 추정용 단서: 외부 스크립트·스타일 주소와 generator 메타
+  const gen = ((html.match(/<meta[^>]+name=["']generator["'][^>]*content=["']([^"']*)["']/i) || [])[1] || '').trim();
+  const assets = [...html.matchAll(/<(?:script|link)[^>]+(?:src|href)=["']([^"']+\.(?:js|css|mjs)(?:\?[^"']*)?)["']/gi)]
+    .map((m) => m[1].replace(/\?.*$/, ''))
+    .filter((x, i, a) => a.indexOf(x) === i)
+    .slice(0, 25);
+  const hints = [
+    gen && `generator: ${decodeEntities(gen)}`,
+    /__NEXT_DATA__|\/_next\//.test(html) && 'Next.js 흔적',
+    /data-reactroot|react(-dom)?(\.production)?(\.min)?\.js/i.test(html) && 'React 흔적',
+    /data-v-[0-9a-f]{6,}|vue(\.runtime)?(\.global)?(\.prod)?(\.min)?\.js/i.test(html) && 'Vue 흔적',
+    /\/assets\/index-[\w-]+\.js/.test(html) && 'Vite 빌드 흔적',
+    /streamlit/i.test(html) && 'Streamlit 흔적',
+    /gradio/i.test(html) && 'Gradio 흔적',
+  ].filter(Boolean);
+  return { title, desc, text: text.slice(0, 6000), assets, hints };
+}
+
+class PageError extends Error {
+  constructor(message, status = 0) {
+    super(message);
+    this.status = status;
+  }
 }
 
 /** GitHub Pages(또는 github.io에서 리다이렉트된 공개 사이트)의 텍스트를 가져온다 */
@@ -123,14 +152,14 @@ export async function fetchPageText(pageUrl) {
     if (!isSafeHost(u.hostname)) throw new Error('허용되지 않는 주소');
     const res = await fetch(url, {
       redirect: 'manual',
-      headers: { 'User-Agent': 'proMan-project-gallery' },
+      headers: { 'User-Agent': 'Mozilla/5.0 (compatible; proMan-project-gallery)', Accept: 'text/html,*/*;q=0.8' },
       signal: AbortSignal.timeout(15000),
     });
     if (res.status >= 300 && res.status < 400 && res.headers.get('location')) {
       url = new URL(res.headers.get('location'), url).href;
       continue;
     }
-    if (!res.ok) throw new Error(`웹페이지 응답 오류 (${res.status})`);
+    if (!res.ok) throw new PageError(`웹페이지 응답 오류 (${res.status})`, res.status);
     const html = (await res.text()).slice(0, 500_000);
     return htmlToText(html);
   }
@@ -142,6 +171,7 @@ export async function fetchPageText(pageUrl) {
  * 일시적인 오류(한도 초과 등)는 fetchError 에 기록하고 가능한 만큼 반환한다.
  */
 export async function collectRepoData(parsed, { token } = {}) {
+  if (parsed.type === 'site') return collectSiteData(parsed);
   const g = (p) => gh(p, token);
   const out = {
     owner: parsed.owner,
@@ -225,7 +255,7 @@ export async function collectRepoData(parsed, { token } = {}) {
   if (out.pagesUrl) {
     try {
       const pt = await fetchPageText(out.pagesUrl);
-      out.pageText = [pt.title && `제목: ${pt.title}`, pt.desc && `설명: ${pt.desc}`, pt.text].filter(Boolean).join('\n');
+      out.pageText = pageTextOf(pt);
       if (!info && pt.title) out.title = pt.title.slice(0, 80);
     } catch (e) {
       if (parsed.type === 'pages' && !info) {
@@ -235,5 +265,38 @@ export async function collectRepoData(parsed, { token } = {}) {
     }
   }
 
+  return out;
+}
+
+const pageTextOf = (pt) =>
+  [
+    pt.title && `제목: ${pt.title}`,
+    pt.desc && `설명: ${pt.desc}`,
+    pt.hints?.length && `기술 단서: ${pt.hints.join(', ')}`,
+    pt.assets?.length && `불러오는 파일: ${pt.assets.join(', ')}`,
+    pt.text,
+  ].filter(Boolean).join('\n');
+
+/**
+ * 일반 웹사이트 정보. 없는 주소(404/410)면 GithubError(404)를 던지고,
+ * 그 밖의 실패(봇 차단, 시간 초과 등)는 등록은 받되 브리지가 다시 가져오도록 표시한다.
+ */
+async function collectSiteData(parsed) {
+  const out = {
+    owner: null, repo: null, title: parsed.host, repoDesc: null, language: null, topics: [], stars: 0,
+    readme: null, readmePath: null, readmeBranch: null, treeText: null,
+    pagesUrl: parsed.url, pageText: null, errors: [],
+  };
+  try {
+    const pt = await fetchPageText(parsed.url);
+    out.pageText = pageTextOf(pt);
+    if (pt.title) out.title = pt.title.slice(0, 80);
+    if (pt.desc) out.repoDesc = pt.desc.slice(0, 1000);
+  } catch (e) {
+    if (e instanceof PageError && (e.status === 404 || e.status === 410)) {
+      throw new GithubError('웹페이지를 찾을 수 없습니다 (404). 주소를 확인하세요.', 404);
+    }
+    out.errors.push('웹페이지에 연결할 수 없습니다: ' + (e.name === 'TimeoutError' ? '응답 시간 초과' : e.message));
+  }
   return out;
 }

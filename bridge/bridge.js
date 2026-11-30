@@ -15,7 +15,7 @@ import readline from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseGithubUrl, collectRepoData, GithubError } from '../worker/src/github.js';
 
-const VERSION = '2.0.0';
+const VERSION = '2.2.0';
 const DIR = path.dirname(fileURLToPath(import.meta.url));
 const CONFIG_FILE = path.join(DIR, 'config.json');
 const WORK_DIR = path.join(os.tmpdir(), 'proman-claude-work'); // 빈 작업 폴더 (CLI가 파일을 건드리지 않도록)
@@ -44,7 +44,11 @@ async function resolveConfig() {
     claude: arg('claude') || process.env.PROMAN_CLAUDE || saved.claude || 'claude',
     githubToken: process.env.GITHUB_TOKEN || saved.githubToken || '',
   };
+  // 저장된 설정이 없을 때나 직접 입력받았을 때만 config.json에 저장한다
+  // (--server/--token 으로 다른 서버에 잠깐 붙여도 저장된 설정을 덮어쓰지 않도록)
+  let save = !fs.existsSync(CONFIG_FILE);
   if (!cfg.server || !cfg.token) {
+    save = true;
     if (!process.stdin.isTTY) {
       console.error('서버 주소와 브리지 토큰이 필요합니다: --server <주소> --token <토큰>');
       process.exit(1);
@@ -61,7 +65,7 @@ async function resolveConfig() {
     process.exit(1);
   }
   if (!SAFE.test(cfg.claude)) cfg.claude = 'claude';
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify({ server: cfg.server, token: cfg.token, claude: cfg.claude, githubToken: saved.githubToken }, null, 2));
+  if (save) fs.writeFileSync(CONFIG_FILE, JSON.stringify({ server: cfg.server, token: cfg.token, claude: cfg.claude, githubToken: saved.githubToken }, null, 2));
   return cfg;
 }
 

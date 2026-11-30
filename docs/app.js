@@ -55,6 +55,7 @@
   const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
   const cohortLabel = (y, t) => `${String(y).slice(-2)}년 ${t}기`;
   const fmtDate = (iso) => {
     if (!iso) return '';
@@ -329,6 +330,8 @@
           <div class="row-links">
             ${p.repoUrl ? `<a class="btn sm" href="${esc(p.repoUrl)}" target="_blank" rel="noopener noreferrer" data-stop>GitHub</a>` : ''}
             ${p.pagesUrl ? `<a class="btn sm" href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer" data-stop>웹페이지</a>` : ''}
+            <button class="btn sm" data-stop data-row-act="edit" title="등록 비밀번호로 수정">수정</button>
+            <button class="btn sm danger" data-stop data-row-act="del" title="등록 비밀번호로 삭제">삭제</button>
           </div>
           <div class="row-meta">${p.analysisStatus === 'done' ? '' : `<span class="badge ${st.c}">${st.t}</span> `}${fmtDate(p.createdAt)}</div>
         </div>
@@ -359,6 +362,13 @@
       };
       el.addEventListener('click', open);
       el.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(e); });
+      $$('[data-row-act]', el).forEach((b) => (b.onclick = (e) => {
+        e.stopPropagation();
+        const p = state.projects.find((x) => x.id === Number(el.dataset.id));
+        if (!p) return;
+        if (b.dataset.rowAct === 'del') doDelete(p, true);
+        else startEdit(p, true);
+      }));
     });
   }
 
@@ -421,7 +431,8 @@
 
   function drawDetail(p, tab, queuePos) {
     const hasPreview = !!p.pagesUrl;
-    const tabs = [['ai', 'AI 분석 요약'], ['readme', 'README'], ...(hasPreview ? [['web', '웹페이지 미리보기']] : [])];
+    const isSite = p.urlType === 'site';
+    const tabs = [['ai', 'AI 분석 요약'], ...(isSite ? [] : [['readme', 'README']]), ...(hasPreview ? [['web', '웹페이지 미리보기']] : [])];
     if (!tabs.find((t) => t[0] === tab)) tab = 'ai';
     $('#modalBody').innerHTML = `
       <div class="detail-head">
@@ -433,12 +444,12 @@
           ${(p.topics || []).slice(0, 5).map((t) => `<span class="badge">#${esc(t)}</span>`).join('')}
         </div>
         <h2 id="modalTitle">${esc(p.title || p.repo || '프로젝트')}</h2>
-        <div class="muted">등록: <b style="color:var(--text)">${esc(p.name)}</b> · ${fmtDate(p.createdAt)}${p.owner ? ` · ${esc(p.owner)}/${esc(p.repo)}` : ''}</div>
+        <div class="muted">등록: <b style="color:var(--text)">${esc(p.name)}</b> · ${fmtDate(p.createdAt)}${p.owner ? ` · ${esc(p.owner)}/${esc(p.repo)}` : isSite ? ` · ${esc(hostOf(p.url))}` : ''}</div>
         <p class="detail-summary">${esc(p.summary)}</p>
-        ${p.repoDesc && p.repoDesc !== p.summary ? `<p class="muted small" style="margin:4px 0 0">저장소 설명: ${esc(p.repoDesc)}</p>` : ''}
+        ${p.repoDesc && p.repoDesc !== p.summary ? `<p class="muted small" style="margin:4px 0 0">${isSite ? '사이트 설명' : '저장소 설명'}: ${esc(p.repoDesc)}</p>` : ''}
         <div class="detail-links">
           ${p.repoUrl ? `<a class="btn" href="${esc(p.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub 저장소 열기 ↗</a>` : ''}
-          ${p.pagesUrl ? `<a class="btn primary" href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer">웹페이지 열기 ↗</a>` : ''}
+          ${p.pagesUrl ? `<a class="btn primary" href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer">${isSite ? '사이트 열기' : '웹페이지 열기'} ↗</a>` : ''}
         </div>
       </div>
       <div class="tabs" role="tablist">
@@ -448,7 +459,7 @@
       <div class="detail-foot">
         <span class="small muted">${p.fetchedAt ? `정보 수집: ${fmtDate(p.fetchedAt)}` : ''}${p.fetchError ? ` · <span title="${esc(p.fetchError)}">일부 정보를 가져오지 못함</span>` : ''}</span>
         <div class="inline">
-          <button class="btn sm" id="dRefresh">README 다시 가져오기</button>
+          <button class="btn sm" id="dRefresh">${isSite ? '웹페이지 다시 가져오기' : 'README 다시 가져오기'}</button>
           <button class="btn sm" id="dEdit">수정</button>
           <button class="btn sm danger" id="dDelete">삭제</button>
         </div>
@@ -468,7 +479,7 @@
         body.innerHTML = `<div class="ai-box">
           ${p.aiOneliner ? `<p class="ai-oneliner">${esc(p.aiOneliner)}</p>` : ''}
           <div class="md">${mdToHtml(p.analysis, null)}</div>
-          <p class="small muted" style="margin:14px 0 0">Claude가 README·파일 구성·웹페이지를 바탕으로 자동 작성한 요약입니다 (${fmtDate(p.analyzedAt)}). 정확하지 않을 수 있으니 원문도 확인하세요.</p>
+          <p class="small muted" style="margin:14px 0 0">Claude가 ${isSite ? '웹페이지 내용' : 'README·파일 구성·웹페이지'}를 바탕으로 자동 작성한 요약입니다 (${fmtDate(p.analyzedAt)}). 정확하지 않을 수 있으니 원문도 확인하세요.</p>
         </div>`;
       } else if (p.analysisStatus === 'pending' || p.analysisStatus === 'running') {
         const bridgeOn = state.bridgeOnline !== false;
@@ -544,10 +555,11 @@
     return div.innerHTML;
   }
 
-  async function doDelete(p) {
-    const pw = state.adminToken ? '' : await askPassword('프로젝트 삭제', `"${p.title || p.repo}" 을(를) 삭제하려면 등록할 때 정한 비밀번호를 입력하세요.`);
-    if (pw === null) return openDetail(p.id, false);
-    if (state.adminToken && !confirm(`관리자 권한으로 "${p.title || p.repo}" 을(를) 삭제할까요?`)) return;
+  async function doDelete(p, fromList = false) {
+    const back = () => (fromList ? closeModal() : openDetail(p.id, false));
+    const pw = state.adminToken ? '' : await askPassword('프로젝트 삭제', `"${p.title || p.repo}" (${p.name}) 을(를) 삭제합니다. 되돌릴 수 없습니다. 등록할 때 정한 비밀번호를 입력하세요.`);
+    if (pw === null) return back();
+    if (state.adminToken && !confirm(`관리자 권한으로 "${p.title || p.repo}" 을(를) 삭제할까요?`)) return back();
     try {
       await api(`/api/projects/${p.id}`, { method: 'DELETE', body: { password: pw }, admin: true });
       closeModal();
@@ -557,14 +569,14 @@
     } catch (e) {
       if (e instanceof ServerDownError) return;
       toast(e.message, true);
-      openDetail(p.id, false);
+      back();
     }
   }
 
   async function doRefresh(p) {
-    const pw = state.adminToken ? '' : await askPassword('README 다시 가져오기', 'GitHub에서 최신 README와 정보를 다시 가져오고 AI 분석을 새로 합니다. 등록 비밀번호를 입력하세요.');
+    const pw = state.adminToken ? '' : await askPassword('README 다시 가져오기', '최신 README·웹페이지 정보를 다시 가져오고 AI 분석을 새로 합니다. 등록 비밀번호를 입력하세요.');
     if (pw === null) return openDetail(p.id, false);
-    openModal(`<div class="pad empty"><span class="spinner"></span> GitHub에서 가져오는 중…</div>`);
+    openModal(`<div class="pad empty"><span class="spinner"></span> 최신 정보를 가져오는 중…</div>`);
     try {
       const d = await api(`/api/projects/${p.id}/refresh`, { method: 'POST', body: { password: pw }, admin: true });
       toast('최신 정보로 갱신했습니다.');
@@ -579,17 +591,18 @@
   }
 
   let editing = null; // { project, password }
-  async function startEdit(p) {
+  async function startEdit(p, fromList = false) {
+    const back = () => (fromList ? closeModal() : openDetail(p.id, false));
     let pw = '';
     if (!state.adminToken) {
       pw = await askPassword('프로젝트 수정', '등록할 때 정한 비밀번호를 입력하세요.');
-      if (pw === null) return openDetail(p.id, false);
+      if (pw === null) return back();
       try {
         await api(`/api/projects/${p.id}/verify`, { method: 'POST', body: { password: pw } });
       } catch (e) {
         if (e instanceof ServerDownError) return;
         toast(e.message, true);
-        return openDetail(p.id, false);
+        return back();
       }
     }
     editing = { project: p, password: pw };
@@ -608,7 +621,7 @@
 
     app.innerHTML = `
       <h1 class="page-title">${p ? '프로젝트 수정' : '프로젝트 등록'}</h1>
-      <p class="page-sub">${p ? '내용을 고친 뒤 저장하세요. 주소를 바꾸면 README를 다시 가져오고 AI 분석을 새로 합니다.' : '회원가입 없이 등록할 수 있습니다. 공개(Public) 깃허브 저장소나 깃허브 페이지 주소를 올려 주세요.'}</p>
+      <p class="page-sub">${p ? '내용을 고친 뒤 저장하세요. 주소를 바꾸면 README를 다시 가져오고 AI 분석을 새로 합니다.' : '회원가입 없이 등록할 수 있습니다. 공개(Public) 깃허브 저장소, 깃허브 페이지, 또는 누구나 볼 수 있는 웹사이트 주소를 올려 주세요.'}</p>
       <form class="card form-card" id="regForm" novalidate>
         <div class="form-grid">
           <div>
@@ -624,9 +637,10 @@
             <input class="input" id="fName" name="name" maxlength="30" required value="${esc(p?.name || '')}" placeholder="예) 홍길동, 코딩왕" />
           </div>
           <div>
-            <label class="field-label" for="fUrl"><span class="num">3</span>깃허브 주소 또는 깃허브 페이지 주소</label>
-            <input class="input" id="fUrl" name="url" maxlength="300" required inputmode="url" value="${esc(p?.url || '')}" placeholder="https://github.com/아이디/저장소  또는  https://아이디.github.io/저장소" />
-            <div class="field-help">공개 저장소여야 README를 가져올 수 있습니다. 깃허브 페이지 주소를 넣으면 저장소도 자동으로 찾아 연결합니다.</div>
+            <label class="field-label" for="fUrl"><span class="num">3</span>프로젝트 주소 (깃허브 · 깃허브 페이지 · 웹사이트)</label>
+            <input class="input" id="fUrl" name="url" maxlength="300" required inputmode="url" value="${esc(p?.url || '')}" placeholder="https://github.com/아이디/저장소  ·  https://아이디.github.io/저장소  ·  https://내사이트.vercel.app" />
+            <div class="field-help">깃허브 저장소는 공개(Public)여야 README를 가져올 수 있고, 깃허브 페이지는 저장소도 자동으로 찾아 연결합니다.<br>
+            그 밖의 웹사이트(Vercel·Netlify·Notion·개인 도메인 등)는 웹페이지 내용을 읽어 간단히 분석합니다. 로그인해야 보이는 페이지는 분석할 수 없습니다.</div>
           </div>
           <div>
             <label class="field-label" for="fField"><span class="num">4</span>분야</label>
@@ -667,8 +681,8 @@
       const v = Object.fromEntries(fd.entries());
       const msg = (t, cls = 'error') => ($('#formMsg').innerHTML = t ? `<div class="alert ${cls}">${t}</div>` : '');
       if (!v.name.trim()) return msg('등록명을 입력하세요.');
-      if (!v.url.trim()) return msg('깃허브 주소를 입력하세요.');
-      if (!/(^|\/\/)(www\.)?github\.com\/[^/]+\/[^/]+|[a-z0-9-]+\.github\.io/i.test(v.url)) return msg('github.com/아이디/저장소 또는 아이디.github.io 형식의 주소를 입력하세요.');
+      if (!v.url.trim()) return msg('프로젝트 주소를 입력하세요.');
+      if (!/^(https?:\/\/)?[^\s/:]+\.[^\s/:]{2,}(:\d+)?(\/\S*)?$/i.test(v.url.trim())) return msg('https://로 시작하는 올바른 웹 주소를 입력하세요.');
       if (!v.field.trim()) return msg('분야를 입력하세요.');
       if (!v.summary.trim()) return msg('요약을 입력하세요.');
       if (!p || v.password) {
