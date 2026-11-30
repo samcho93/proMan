@@ -557,11 +557,10 @@
 
   async function doDelete(p, fromList = false) {
     const back = () => (fromList ? closeModal() : openDetail(p.id, false));
-    const pw = state.adminToken ? '' : await askPassword('프로젝트 삭제', `"${p.title || p.repo}" (${p.name}) 을(를) 삭제합니다. 되돌릴 수 없습니다. 등록할 때 정한 비밀번호를 입력하세요.`);
+    const pw = await askPassword('프로젝트 삭제', `"${p.title || p.repo}" (${p.name}) 을(를) 삭제합니다. 되돌릴 수 없습니다. 등록할 때 정한 비밀번호를 입력하세요.`);
     if (pw === null) return back();
-    if (state.adminToken && !confirm(`관리자 권한으로 "${p.title || p.repo}" 을(를) 삭제할까요?`)) return back();
     try {
-      await api(`/api/projects/${p.id}`, { method: 'DELETE', body: { password: pw }, admin: true });
+      await api(`/api/projects/${p.id}`, { method: 'DELETE', body: { password: pw } });
       closeModal();
       toast('삭제되었습니다.');
       await loadProjects();
@@ -574,11 +573,11 @@
   }
 
   async function doRefresh(p) {
-    const pw = state.adminToken ? '' : await askPassword('README 다시 가져오기', '최신 README·웹페이지 정보를 다시 가져오고 AI 분석을 새로 합니다. 등록 비밀번호를 입력하세요.');
+    const pw = await askPassword('정보 다시 가져오기', '최신 README·웹페이지 정보를 다시 가져오고 AI 분석을 새로 합니다. 등록 비밀번호를 입력하세요.');
     if (pw === null) return openDetail(p.id, false);
     openModal(`<div class="pad empty"><span class="spinner"></span> 최신 정보를 가져오는 중…</div>`);
     try {
-      const d = await api(`/api/projects/${p.id}/refresh`, { method: 'POST', body: { password: pw }, admin: true });
+      const d = await api(`/api/projects/${p.id}/refresh`, { method: 'POST', body: { password: pw } });
       toast('최신 정보로 갱신했습니다.');
       await loadProjects();
       drawRows();
@@ -594,7 +593,7 @@
   async function startEdit(p, fromList = false) {
     const back = () => (fromList ? closeModal() : openDetail(p.id, false));
     let pw = '';
-    if (!state.adminToken) {
+    {
       pw = await askPassword('프로젝트 수정', '등록할 때 정한 비밀번호를 입력하세요.');
       if (pw === null) return back();
       try {
@@ -702,7 +701,7 @@
         let d;
         if (p) {
           d = await api(`/api/projects/${p.id}`, {
-            method: 'PUT', admin: true,
+            method: 'PUT', admin: !!ed.viaAdmin,
             body: { ...payload, currentPassword: ed.password, newPassword: v.password || '' },
           });
         } else {
@@ -1005,7 +1004,7 @@
         try { await api(`/api/admin/projects/${id}/analyze`, { method: 'POST', admin: true }); toast('분석 대기열에 넣었습니다.'); reload(); }
         catch (err) { toast(err.message, true); }
       } else if (b.dataset.act === 'edit') {
-        editing = { project: p, password: '' };
+        editing = { project: p, password: '', viaAdmin: true };
         location.hash = '#/register';
       } else if (b.dataset.act === 'del') {
         if (!confirm(`"${p.title || p.repo}" (${p.name}) 을(를) 삭제할까요? 되돌릴 수 없습니다.`)) return;
