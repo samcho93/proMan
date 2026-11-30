@@ -270,8 +270,13 @@
       name: (a, b) => byName(a, b) || b.id - a.id,
       nameDesc: (a, b) => -byName(a, b) || b.id - a.id,
       field: (a, b) => a.field.localeCompare(b.field, 'ko') || byName(a, b),
-      cohort: (a, b) => byCohort(a, b) || byName(a, b),
+      cohort: (a, b) => byCohort(a, b) || b.id - a.id,
     };
+    if (sort === 'pick') {
+      // 추천 먼저: 좋아요 상위(👍 추천 표시) 프로젝트를 좋아요 순으로 앞에, 나머지는 최근 등록순
+      const top = topLiked();
+      return list.sort((a, b) => (top.has(b.id) - top.has(a.id)) || (top.has(a.id) ? sorters.likes(a, b) : sorters.new(a, b)));
+    }
     return list.sort(sorters[sort] || sorters.new);
   }
 
@@ -306,15 +311,22 @@
         </select>
         <select class="input" id="fSort" aria-label="정렬">
           ${[
-            ['new', '최근 등록순'], ['likes', '추천순 (좋아요 많은 순)'], ['old', '오래된 등록순'], ['name', '이름순 (가나다)'], ['nameDesc', '이름 역순'],
+            ['new', '최근 등록순'], ['pick', '추천 먼저'], ['likes', '좋아요 많은 순'], ['old', '오래된 등록순'], ['name', '이름순 (가나다)'], ['nameDesc', '이름 역순'],
             ['field', '분야순'], ['cohort', '기수순'],
           ].map(([v, t]) => `<option value="${v}" ${f.sort === v ? 'selected' : ''}>${t}</option>`).join('')}
         </select>
       </div>
-      ${cohorts.length > 1 ? `<div class="chips">
-        <button class="chip ${!f.cohort ? 'active' : ''}" data-cohort="">전체</button>
-        ${cohorts.map((c) => `<button class="chip ${f.cohort === `${c.y}-${c.t}` ? 'active' : ''}" data-cohort="${c.y}-${c.t}">${cohortLabel(c.y, c.t)}</button>`).join('')}
-      </div>` : ''}
+      <div class="chips-bar">
+        <div class="chips">
+          ${cohorts.length > 1 ? `<button class="chip ${!f.cohort ? 'active' : ''}" data-cohort="">전체</button>
+          ${cohorts.map((c) => `<button class="chip ${f.cohort === `${c.y}-${c.t}` ? 'active' : ''}" data-cohort="${c.y}-${c.t}">${cohortLabel(c.y, c.t)}</button>`).join('')}` : ''}
+        </div>
+        <div class="sort-seg" role="group" aria-label="빠른 정렬">
+          <span class="sort-label">정렬</span>
+          ${[['cohort', '기수'], ['likes', '좋아요'], ['pick', '추천']].map(([v, t]) =>
+            `<button class="chip ${f.sort === v ? 'active' : ''}" data-qsort="${v}" aria-pressed="${f.sort === v}" title="${v === 'cohort' ? '기수별로 묶어서 보기' : v === 'likes' ? '좋아요 많은 순' : '👍 추천 프로젝트 먼저'}">${t}</button>`).join('')}
+        </div>
+      </div>
       <div class="list-layout cols-${state.columns} ${state.columns >= 3 ? 'rank-top' : 'rank-side'}">
         <div id="listArea"></div>
         <aside id="statsArea" aria-label="등록자별 통계"></aside>
@@ -323,7 +335,19 @@
     $('#q').addEventListener('input', debounce((e) => { state.filter.q = e.target.value; drawRows(); }, 150));
     $('#fCohort').onchange = (e) => { state.filter.cohort = e.target.value; renderList(app); };
     $('#fField').onchange = (e) => { state.filter.field = e.target.value; drawRows(); };
-    $('#fSort').onchange = (e) => { state.filter.sort = e.target.value; drawRows(); };
+    const setSort = (v) => {
+      state.filter.sort = v;
+      $('#fSort').value = v;
+      $$('[data-qsort]').forEach((x) => {
+        const on = x.dataset.qsort === v;
+        x.classList.toggle('active', on);
+        x.setAttribute('aria-pressed', String(on));
+      });
+      drawRows();
+    };
+    $('#fSort').onchange = (e) => setSort(e.target.value);
+    // 오른쪽 빠른 정렬: 다시 누르면 기본(최근 등록순)으로
+    $$('[data-qsort]').forEach((b) => (b.onclick = () => setSort(state.filter.sort === b.dataset.qsort ? 'new' : b.dataset.qsort)));
     $$('.chip[data-cohort]').forEach((b) => (b.onclick = () => {
       state.filter.cohort = b.dataset.cohort;
       if (!b.dataset.cohort) { state.filter.q = ''; state.filter.field = ''; } // '전체'는 검색·분야도 해제
@@ -355,7 +379,7 @@
         $('.heart', b).textContent = d.liked ? '♥' : '♡';
         $('.like-n', b).textContent = d.likes;
       });
-      if (state.filter.sort === 'likes' && $('#listArea')) drawRows();
+      if ((state.filter.sort === 'likes' || state.filter.sort === 'pick') && $('#listArea')) drawRows();
       else drawStats();
     } catch (e) {
       if (!(e instanceof ServerDownError)) toast(e.message, true);
@@ -466,6 +490,22 @@
     }));
   }
 
+  // 기수순 정렬: 기수마다 제목을 달아 묶어서 보여 줌
+  function cohortGroups(list, top) {
+    const groups = [];
+    list.forEach((p) => {
+      const k = `${p.cohortYear}-${p.cohortTerm}`;
+      const g = groups[groups.length - 1];
+      if (g && g.k === k) g.items.push(p);
+      else groups.push({ k, y: p.cohortYear, t: p.cohortTerm, items: [p] });
+    });
+    return groups.map((g) => `
+      <section class="cohort-group">
+        <h2 class="group-title"><span class="badge cohort">${cohortLabel(g.y, g.t)}</span><span>${g.y}년 ${g.t}기 프로젝트</span><span class="group-count">${g.items.length}개</span></h2>
+        <div class="rows">${g.items.map((p) => rowHtml(p, top)).join('')}</div>
+      </section>`).join('');
+  }
+
   function drawRows() {
     const area = $('#listArea');
     if (!area) return;
@@ -491,7 +531,7 @@
     if (!list.length) {
       area.innerHTML = `${info}<div class="card empty">조건에 맞는 프로젝트가 없습니다.</div>`;
     } else {
-      area.innerHTML = `${info}<div class="rows">${list.map((p) => rowHtml(p, top)).join('')}</div>`;
+      area.innerHTML = info + (f.sort === 'cohort' ? cohortGroups(list, top) : `<div class="rows">${list.map((p) => rowHtml(p, top)).join('')}</div>`);
     }
     const cf = $('#clearFilter', area);
     if (cf) cf.onclick = () => {

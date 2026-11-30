@@ -178,7 +178,14 @@ h1.page-title { font-size: 24px; margin: 0 0 4px; letter-spacing: -0.02em; }
 }
 .input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 textarea.input { resize: vertical; min-height: 96px; }
-.chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 0 0 14px; }
+.chips-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px 14px; flex-wrap: wrap; margin: 0 0 14px; }
+.chips { display: flex; gap: 6px; flex-wrap: wrap; margin: 0; }
+.sort-seg { display: flex; align-items: center; gap: 6px; margin-left: auto; }
+.sort-label { font-size: 12px; color: var(--faint); font-weight: 600; }
+.cohort-group + .cohort-group { margin-top: 22px; }
+.group-title { display: flex; align-items: center; gap: 8px; margin: 0 0 10px; font-size: 16px; padding-bottom: 8px; border-bottom: 1px solid var(--border); }
+.group-title .badge { font-size: 13px; }
+.group-count { margin-left: auto; font-size: 13px; font-weight: 600; color: var(--muted); }
 .chip {
   border: 1px solid var(--border); background: var(--surface); border-radius: 999px;
   padding: 4px 12px; font-size: 13px; cursor: pointer; color: var(--muted); font-weight: 600;
