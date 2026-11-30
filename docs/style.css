@@ -241,12 +241,44 @@ textarea.input { resize: vertical; min-height: 96px; }
 .bar-row:hover .bar-fill, .bar-row.active .bar-fill { filter: brightness(1.12); }
 .bar-val { font-size: 12px; color: var(--muted); text-align: right; font-variant-numeric: tabular-nums; }
 
+/* 열 개수 (관리자 설정) */
+.cols-1 .rows { grid-template-columns: 1fr; }
+.cols-3 .rows { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.cols-4 .rows { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+/* 3열 이상: 랭킹을 목록 위로, 막대는 가로로 나란히 */
+.list-layout.rank-top { grid-template-columns: 1fr; }
+.rank-top #statsArea { position: static; order: -1; }
+.rank-top .bars { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 2px 14px; }
+@media (max-width: 1100px) {
+  .cols-4 .rows { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .rank-top .bars { grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); }
+}
 @media (max-width: 960px) {
   .list-layout { grid-template-columns: 1fr; }
   #statsArea { position: static; order: -1; }
+  .cols-3 .rows, .cols-4 .rows { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 @media (max-width: 640px) {
-  .rows { grid-template-columns: 1fr; }
+  .rows, .cols-3 .rows, .cols-4 .rows { grid-template-columns: 1fr; }
+}
+
+/* 관리자: 열 개수 선택 */
+.col-picker { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+.col-opt {
+  display: flex; flex-direction: column; align-items: center; gap: 2px; padding: 10px 6px;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface); cursor: pointer;
+}
+.col-opt:hover { background: var(--surface-2); }
+.col-opt.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+.col-opt.on b { color: var(--accent); }
+.col-prev { width: 84px; height: 50px; display: grid; gap: 3px; margin-bottom: 4px; }
+.col-prev.side { grid-template-columns: 1fr 20px; }
+.col-prev.top { grid-template-rows: 9px 1fr; }
+.col-prev i { display: block; background: var(--surface-2); border: 1px solid var(--border); border-radius: 3px; }
+.col-prev i.rk { background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+.cp-grid { display: grid; gap: 3px; }
+@media (max-width: 520px) {
+  .col-picker { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 /* ── 폼 ── */

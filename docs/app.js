@@ -54,6 +54,7 @@
     cohorts: [], // 관리자가 만든 기수 목록 [{year, term, count}]
     loaded: false,
     filter: { q: '', cohort: '', field: '', sort: 'new' },
+    columns: 2, // 대문 화면 한 행당 열 개수 (관리자 설정)
     statsBy: null, // 등록자 랭킹 기준: likes(좋아요 순) | count(자료 올린 순), null이면 자동
     adminToken: ssGet('proman.admin'),
     adminStatus: null,
@@ -229,6 +230,7 @@
       const d = await api('/api/projects');
       state.projects = d.projects || [];
       state.cohorts = d.cohorts || [];
+      if (d.display && d.display.columns) state.columns = d.display.columns;
       state.loaded = true;
     } catch (e) {
       if (!(e instanceof ServerDownError)) toast(e.message, true);
@@ -313,7 +315,7 @@
         <button class="chip ${!f.cohort ? 'active' : ''}" data-cohort="">전체</button>
         ${cohorts.map((c) => `<button class="chip ${f.cohort === `${c.y}-${c.t}` ? 'active' : ''}" data-cohort="${c.y}-${c.t}">${cohortLabel(c.y, c.t)}</button>`).join('')}
       </div>` : ''}
-      <div class="list-layout">
+      <div class="list-layout cols-${state.columns} ${state.columns >= 3 ? 'rank-top' : 'rank-side'}">
         <div id="listArea"></div>
         <aside id="statsArea" aria-label="등록자별 통계"></aside>
       </div>`;
@@ -972,6 +974,18 @@
           <div class="inline"><code class="log" style="margin:0;flex:1">node bridge/bridge.js --server ${esc(server)} --token ••••</code><button class="btn sm" data-copy="${esc(tokenCmd)}">명령 복사</button></div>` : ''}
         </div>
       </section>
+      <section class="card panel" style="margin-bottom:14px">
+        <h3>대문 화면 구성</h3>
+        <p class="small muted" style="margin:0 0 10px">프로젝트 목록 한 행에 몇 개씩 보일지 고릅니다. 1~2열은 랭킹이 오른쪽에, 3열 이상은 랭킹이 목록 위에 표시됩니다. (좁은 화면에서는 자동으로 열 수가 줄어듭니다)</p>
+        <div class="col-picker" role="radiogroup" aria-label="한 행당 열 개수">
+          ${[1, 2, 3, 4].map((n) => `<button class="col-opt ${s.settings.listColumns === n ? 'on' : ''}" data-cols="${n}" role="radio" aria-checked="${s.settings.listColumns === n}">
+            <span class="col-prev ${n >= 3 ? 'top' : 'side'}">
+              ${n >= 3 ? '<i class="rk"></i>' : ''}<span class="cp-grid" style="grid-template-columns:repeat(${n},1fr)">${'<i></i>'.repeat(n * 2)}</span>${n < 3 ? '<i class="rk"></i>' : ''}
+            </span>
+            <b>${n}열</b><span class="small muted">${n >= 3 ? '랭킹 위' : '랭킹 오른쪽'}</span>
+          </button>`).join('')}
+        </div>
+      </section>
       <div class="admin-grid">
         <section class="card panel">
           <h3>자동 분석</h3>
@@ -1103,6 +1117,19 @@
         btn.disabled = false;
       }
     };
+    $$('[data-cols]').forEach((b) => (b.onclick = async () => {
+      const n = Number(b.dataset.cols);
+      try {
+        await api('/api/admin/settings', { method: 'PUT', admin: true, body: { listColumns: n } });
+        state.columns = n;
+        $$('[data-cols]').forEach((x) => {
+          const on = Number(x.dataset.cols) === n;
+          x.classList.toggle('on', on);
+          x.setAttribute('aria-checked', String(on));
+        });
+        toast(`대문 화면을 한 행당 ${n}열로 바꿨습니다.`);
+      } catch (err) { toast(err.message, true); }
+    }));
     $('#admAuto').onchange = async (e) => {
       try {
         await api('/api/admin/settings', { method: 'PUT', admin: true, body: { autoAnalyze: e.target.checked } });

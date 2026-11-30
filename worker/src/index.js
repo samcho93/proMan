@@ -4,7 +4,7 @@ import { parseGithubUrl, collectRepoData, GithubError } from './github.js';
 import { buildPrompt, parseResult } from './prompt.js';
 import { hashPassword, verifyPassword, randomToken, safeEqual } from './crypto.js';
 
-const VERSION = '2.3.0';
+const VERSION = '2.4.0';
 const BRIDGE_ONLINE_MS = 45_000; // 브리지가 이 시간 안에 접속했으면 "연결됨"
 const BRIDGE_SEEN_WRITE_MS = 15_000; // 접속 시각 기록 간격 (D1 쓰기 절약)
 const LEASE_MS = 10 * 60_000; // 분석 작업 임대 시간 (브리지가 죽으면 다시 대기열로)
@@ -221,6 +221,12 @@ async function listCohorts(env) {
   return results;
 }
 
+// 대문 화면 한 행당 프로젝트 열 개수 (1~4, 기본 2)
+async function listColumns(env) {
+  const n = Number(await getSetting(env, 'list_columns', '2'));
+  return Number.isInteger(n) && n >= 1 && n <= 4 ? n : 2;
+}
+
 const TRANSIENT = /한도|연결할 수 없|API 오류/;
 
 /** GitHub 정보 수집. 저장소가 없으면 오류, 일시적 실패(한도 초과 등)면 브리지가 나중에 가져오도록 표시 */
@@ -323,6 +329,7 @@ route('GET', '/api/projects', async (req, env) => {
   return json({
     projects: results.map((r) => ({ ...toProject(r), liked: mine.has(r.id) })),
     cohorts: await listCohorts(env),
+    display: { columns: await listColumns(env) },
   });
 });
 
@@ -473,6 +480,7 @@ route('GET', '/api/admin/status', async (req, env) => {
     settings: {
       autoAnalyze: (await getSetting(env, 'auto_analyze', '1')) === '1',
       claudeModel: (await getSetting(env, 'claude_model', '')) || '',
+      listColumns: await listColumns(env),
     },
     isDefaultPassword: await verifyPassword('1234', await getSetting(env, 'admin_pw')),
     githubToken: !!env.GITHUB_TOKEN,
@@ -500,6 +508,11 @@ route('PUT', '/api/admin/settings', async (req, env) => {
   await requireAdmin(req, env);
   const b = await body(req);
   if (typeof b.autoAnalyze === 'boolean') await setSetting(env, 'auto_analyze', b.autoAnalyze ? '1' : '0');
+  if (b.listColumns !== undefined) {
+    const n = Number(b.listColumns);
+    if (!Number.isInteger(n) || n < 1 || n > 4) return fail(400, '열 개수는 1~4 중에서 고르세요.');
+    await setSetting(env, 'list_columns', String(n));
+  }
   if (typeof b.claudeModel === 'string') {
     const m = b.claudeModel.trim();
     if (m && !/^[A-Za-z0-9._\-[\]]{1,60}$/.test(m)) return fail(400, '모델 이름 형식이 올바르지 않습니다.');
