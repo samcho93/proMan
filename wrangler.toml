@@ -1,0 +1,18 @@
+name = "proman"
+main = "worker/src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+# docs/ 폴더의 웹 화면을 함께 제공 (/api/* 는 Worker가 처리)
+[assets]
+directory = "./docs"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "proman"
+database_id = "e4884149-593a-47be-bb0c-b630ac3850a1"
+
+[observability]
+enabled = true

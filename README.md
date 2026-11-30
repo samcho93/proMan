@@ -2,69 +2,79 @@
 
 분당융합기술교육원 **AI응용소프트웨어과** 학생들이 기수별(예: 26년 1기, 26년 2기 — 1년 2기수) 프로젝트를 자유롭게 등록하고, 서로의 프로젝트를 검색·참고할 수 있는 웹 도구입니다.
 
+- **접속 주소 (어디서나):** https://proman.samdori93.workers.dev
+- **GitHub Pages 주소 (같은 서버 사용):** https://samcho93.github.io/proMan/
+
+## 기능
+
 - **회원가입 없이 등록**: 기수 → 등록명(이름/별명) → 깃허브 저장소 또는 깃허브 페이지 주소 → 분야 → 요약 → 비밀번호(수정·삭제용)
-- **README 자동 표시**: 등록한 저장소의 `README.md`를 가져와 보여 주고, 상대 링크·이미지는 GitHub 주소로 연결
+- **README 표시**: 등록한 저장소의 `README.md`를 가져와 보여 주고, 상대 링크·이미지는 GitHub 주소로 연결
 - **웹페이지 미리보기**: 깃허브 페이지가 있으면 바로 열거나 화면 안에서 미리보기
-- **Claude AI 분석**: 서버에 연결된 Claude CLI가 README·파일 구성·웹페이지를 읽고 "어떤 프로그램인지 / 주요 기능 / 사용 기술 / 실행 방법 / 참고 포인트"를 자동 정리
+- **Claude AI 분석**: README·파일 구성·웹페이지를 읽고 "어떤 프로그램인지 / 주요 기능 / 사용 기술 / 실행 방법 / 참고 포인트"를 정리
 - **검색·정렬**: 이름·별명·프로젝트명·기술로 검색, 기수/분야 필터, 이름순·분야순·기수순·등록순 정렬
-- **관리자 메뉴**: 기본 비밀번호 `1234`(변경 가능), Claude CLI 연결 상태 확인·테스트, 자동 분석 켜기/끄기, 재분석, 모든 프로젝트 수정·삭제
-- **서버 꺼짐 안내**: 서버가 실행 중이 아니면 "서버가 켜져 있지 않습니다" 안내를 표시하고, 10초마다 자동 재연결
+- **관리자 메뉴**: 기본 비밀번호 `1234`(변경 가능), Claude 브리지 연결 상태·토큰·응답 테스트, 자동 분석, 재분석, 모든 프로젝트 수정·삭제
+- **서버 꺼짐 안내**: 서버에 연결할 수 없으면 "서버가 켜져 있지 않습니다"를 표시하고 10초마다 다시 연결
 
-## 구성
+## 구조
 
 ```
-server/        Node.js(Express) API 서버 — 로컬 컴퓨터에서 실행
-  index.js     API·정적 파일 제공
-  github.js    GitHub 저장소/README/Pages 정보 수집
-  analyzer.js  Claude CLI 분석 대기열
-  db.js        SQLite 저장소 (Node 내장 node:sqlite, data/proman.db)
-docs/          웹 화면 (GitHub Pages로도 배포되는 정적 파일)
-start.bat      Windows에서 더블클릭으로 서버 실행
+ 학생 브라우저 ──https──▶  Cloudflare Worker + D1  (항상 켜진 공개 서버, 웹 화면 + API)
+                              ▲
+                              │ https (브리지 토큰으로 인증, 5초마다 작업 확인)
+                              │
+                     관리자 PC: Claude 브리지 (bridge/bridge.js)
+                              └─ claude -p  (로컬 Claude CLI로 분석)
 ```
 
-## 서버 실행 (관리자 PC)
+- **서버**는 Cloudflare Workers에서 돌아가므로 같은 네트워크가 아니어도 어디서나 접속할 수 있습니다.
+- **Claude CLI는 Cloudflare에서 실행할 수 없으므로**, 관리자가 자기 PC에서 **브리지**를 실행합니다. 브리지는 서버에서 분석 작업을 받아 `claude`로 분석하고 결과를 올립니다.
+- 브리지가 꺼져 있어도 등록·검색·README 보기는 정상 동작하며, 분석 작업만 대기열에 쌓였다가 브리지를 켜면 차례로 처리됩니다.
+- Cloudflare의 공유 IP는 GitHub API 한도에 자주 걸립니다. 서버가 README를 못 가져오면 브리지가 관리자 PC에서 대신 가져옵니다. (`GITHUB_TOKEN` 설정 권장, 아래 참고)
 
-필요: **Node.js 22.13 이상**(권장 24), 분석 기능을 쓰려면 **Claude Code CLI**(`claude`)가 설치·로그인되어 있어야 합니다.
+```
+worker/src/index.js    Cloudflare Worker API (D1 저장소)
+worker/src/github.js   GitHub 저장소/README/Pages 정보 수집 (Worker·브리지 공용)
+worker/src/prompt.js   분석 프롬프트
+bridge/bridge.js       관리자 PC용 Claude 브리지 (의존성 없음)
+docs/                  웹 화면 (Worker와 GitHub Pages에서 함께 사용)
+start-bridge.bat       Windows에서 더블클릭으로 브리지 실행
+wrangler.toml          Cloudflare 설정
+```
+
+## 관리자: 브리지 실행
+
+필요: **Node.js 20 이상**, **Claude Code CLI**(`claude`)가 설치·로그인된 PC
+
+1. 관리자 페이지(오른쪽 위 **관리자**)에 로그인 → **Claude 브리지** → **브리지 토큰 만들기**
+2. 이 저장소를 내려받은 폴더에서 실행합니다.
+   ```powershell
+   node bridge/bridge.js --server https://proman.samdori93.workers.dev --token <브리지 토큰>
+   ```
+   또는 `start-bridge.bat`을 더블클릭하고 서버 주소와 토큰을 입력합니다. 입력한 값은 `bridge/config.json`에 저장되어(Git에는 안 올라감) 다음부터는 바로 연결됩니다.
+3. 창을 켜 두는 동안 관리자 페이지에 **연결됨 · 분석 가능**으로 표시되고, **응답 테스트**로 Claude 연결을 확인할 수 있습니다. 끄려면 Ctrl+C.
+
+브리지 옵션: `--claude <경로>`(claude 명령 위치), 환경 변수 `GITHUB_TOKEN`(README 대신 가져올 때 사용).
+토큰이 노출되면 관리자 페이지에서 **토큰 다시 만들기**를 누르세요.
+
+## 서버 배포 / 개발 (Cloudflare)
 
 ```powershell
 npm install
-npm start
+npx wrangler login          # 최초 1회
+npx wrangler deploy         # 배포 → https://proman.<계정>.workers.dev
+npm run dev                 # 로컬 테스트 서버 http://localhost:8787 (로컬 D1)
 ```
 
-또는 `start.bat`을 더블클릭합니다. 실행되면 콘솔에 접속 주소가 표시됩니다.
+- 테이블은 첫 요청 때 자동으로 만들어집니다. 처음 관리자 비밀번호는 `1234`입니다.
+- **GitHub 토큰(권장)**: 권한이 하나도 없는 fine-grained 토큰을 만들어 등록하면 README 수집 한도가 크게 늘어납니다.
+  ```powershell
+  npx wrangler secret put GITHUB_TOKEN
+  ```
+- 데이터 백업: `npx wrangler d1 export proman --remote --output backup.sql`
 
-```
-이 컴퓨터:      http://localhost:3000
-같은 네트워크:  http://192.168.x.x:3000
-```
+## 보안
 
-- 서버가 켜질 때 `claude` CLI를 자동으로 찾아 연결합니다. 연결되지 않았다면 터미널에서 `claude`를 한 번 실행해 로그인한 뒤 관리자 페이지의 **연결 다시 확인**을 누르세요(1분마다 자동 재확인).
-- 학생이 프로젝트를 등록하면 대기열에 들어가 순서대로 분석되고, 완료되면 목록과 상세 화면에 요약이 표시됩니다.
-- 환경 변수
-  - `PORT` (기본 3000), `HOST` (기본 0.0.0.0)
-  - `GITHUB_TOKEN` — GitHub API 한도(비인증 시간당 60회)를 늘리고 싶을 때 (권한 없는 토큰이면 충분)
-  - `PROMAN_DATA` — 데이터 폴더 위치 (기본 `data/`)
-
-## 학생 접속 방법
-
-| 방법 | 주소 | 비고 |
-| --- | --- | --- |
-| 같은 교실/네트워크 | `http://서버PC_IP:3000` | 가장 간단. Windows 방화벽에서 포트 허용 필요 |
-| GitHub Pages | https://samcho93.github.io/proMan/ | 화면은 항상 열림. 서버 주소는 오른쪽 위 **서버 상태** 버튼에서 설정 |
-
-GitHub Pages(https)에서 서버(http)로 연결할 때 브라우저 보안 정책상 **`http://localhost` 또는 `https` 주소만** 연결됩니다.
-외부에서 접속하게 하려면 서버 PC에서 https 터널을 열고 그 주소를 사용하세요. 예:
-
-```powershell
-cloudflared tunnel --url http://localhost:3000
-```
-
-표시된 `https://xxxx.trycloudflare.com` 주소를 학생에게 `https://samcho93.github.io/proMan/?server=https://xxxx.trycloudflare.com` 형태로 공유하면 자동으로 설정됩니다.
-서버에 연결할 수 없으면 화면에 **"서버가 켜져 있지 않습니다"** 가 표시됩니다.
-
-## 데이터와 보안
-
-- 데이터는 `data/proman.db`(SQLite)에 저장되며 Git에 올라가지 않습니다. 백업은 이 파일을 복사하면 됩니다.
-- 프로젝트 비밀번호와 관리자 비밀번호는 scrypt로 해시하여 저장합니다.
+- 프로젝트·관리자 비밀번호는 PBKDF2(SHA-256)로 해시하여 저장합니다.
 - 등록 주소는 `github.com/아이디/저장소` 또는 `아이디.github.io` 형식만 허용합니다(공개 저장소).
-- README 내용은 Claude에게 "분석 자료"로만 전달되며, Claude는 빈 작업 폴더(`data/claude-work`)에서 실행됩니다.
+- 브리지 API는 관리자가 발급한 토큰으로만 호출할 수 있습니다.
+- README 내용은 Claude에게 "분석 자료"로만 전달되며, Claude CLI는 빈 임시 폴더에서 실행됩니다.

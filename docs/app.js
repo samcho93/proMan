@@ -187,8 +187,8 @@
         <p class="muted small" style="margin:0 0 14px">현재 연결: <code>${esc(apiBaseLabel())}</code> · ${state.server === 'ok' ? '<span class="badge ok">연결됨</span>' : state.server === 'down' ? '<span class="badge danger">연결 안 됨</span>' : ''}</p>
         <label class="field-label" for="srvInput">서버 주소</label>
         <input class="input" id="srvInput" placeholder="${servedByServer ? '비워 두면 지금 접속한 서버 사용' : 'http://localhost:3000'}" value="${esc(cur)}" />
-        <p class="field-help">예) <code>http://localhost:3000</code>, <code>https://xxxx.trycloudflare.com</code><br>
-        GitHub Pages(https)에서는 <b>localhost</b> 또는 <b>https</b> 서버 주소만 연결됩니다. 같은 교실 네트워크에서는 <code>http://서버IP:3000</code>으로 직접 접속하세요.</p>
+        <p class="field-help">보통은 비워 두면 됩니다(기본 서버: <code>${esc(String(CFG.apiBase || ''))}</code>).<br>
+        직접 실행한 테스트 서버에 연결할 때만 입력하세요. 예) <code>http://localhost:8787</code></p>
         <div class="form-actions">
           <button class="btn" data-close>취소</button>
           <button class="btn" id="srvReset">기본값</button>
@@ -412,6 +412,7 @@
       $$('[data-close]', $('#modal')).forEach((b) => (b.onclick = closeModal));
       return;
     }
+    state.bridgeOnline = d.bridgeOnline;
     drawDetail(d.project, 'ai', d.queuePosition);
   }
 
@@ -467,12 +468,16 @@
           <p class="small muted" style="margin:14px 0 0">Claude가 README·파일 구성·웹페이지를 바탕으로 자동 작성한 요약입니다 (${fmtDate(p.analyzedAt)}). 정확하지 않을 수 있으니 원문도 확인하세요.</p>
         </div>`;
       } else if (p.analysisStatus === 'pending' || p.analysisStatus === 'running') {
-        body.innerHTML = `<div class="empty"><span class="spinner"></span> ${st.t}…${queuePos > 0 ? ` (앞에 ${queuePos}개 대기)` : ''}<br><span class="small">서버에서 Claude가 프로젝트를 분석하고 있습니다. 완료되면 자동으로 표시됩니다.</span></div>`;
+        const bridgeOn = state.bridgeOnline !== false;
+        body.innerHTML = bridgeOn
+          ? `<div class="empty"><span class="spinner"></span> ${st.t}…${queuePos > 0 ? ` (앞에 ${queuePos}개 대기)` : ''}<br><span class="small">Claude가 프로젝트를 분석하고 있습니다. 완료되면 자동으로 표시됩니다.</span></div>`
+          : `<div class="empty">⏸ AI 분석 대기 중${queuePos > 0 ? ` (앞에 ${queuePos}개 대기)` : ''}<br><span class="small">지금은 관리자 PC의 Claude 브리지가 꺼져 있습니다. 관리자가 브리지를 실행하면 자동으로 분석되어 이곳에 표시됩니다.<br>README와 웹페이지는 위 탭에서 바로 볼 수 있습니다.</span></div>`;
         clearTimeout(state.detailTimer);
         state.detailTimer = setTimeout(async () => {
           if ($('#modal').hidden) return;
           try {
             const d = await api(`/api/projects/${p.id}`);
+            state.bridgeOnline = d.bridgeOnline;
             const cur = $('.tab.active');
             if (!$('#modal').hidden && cur && cur.dataset.tab === 'ai') drawDetail(d.project, 'ai', d.queuePosition);
             if (d.project.analysisStatus === 'done') loadProjects().then(drawRows);
@@ -692,7 +697,7 @@
           d = await api('/api/projects', { method: 'POST', body: { ...payload, password: v.password } });
         }
         editing = null;
-        toast(p ? '수정되었습니다.' : '등록되었습니다! AI 분석이 곧 진행됩니다.');
+        toast(p ? '수정되었습니다.' : state.health?.bridge?.online ? '등록되었습니다! AI 분석이 곧 진행됩니다.' : '등록되었습니다! AI 분석은 관리자 브리지가 켜지면 진행됩니다.');
         await loadProjects();
         location.hash = `#/p/${d.project.id}`;
       } catch (err) {
@@ -744,58 +749,78 @@
     }
     if (route().path !== 'admin') return;
     state.adminStatus = s;
-    const c = s.claude;
+    const b = s.bridge || {};
     const counts = s.counts || {};
-    const total = Object.values(counts).reduce((a, b) => a + b, 0);
-    const byId = new Map(state.projects.map((p) => [p.id, p]));
-    const cur = s.currentId ? byId.get(s.currentId) : null;
+    const total = Object.values(counts).reduce((a, x) => a + x, 0);
+    const cur = s.running;
+    const server = s.serverUrl || location.origin;
+    const tokenCmd = s.bridgeToken ? `node bridge/bridge.js --server ${server} --token ${s.bridgeToken}` : '';
+    const t = s.test;
 
     app.innerHTML = `
       <div class="hero">
-        <div><h1 class="page-title">관리자</h1><p class="page-sub" style="margin:0">Claude CLI 연결 · 자동 분석 · 프로젝트 관리</p></div>
+        <div><h1 class="page-title">관리자</h1><p class="page-sub" style="margin:0">Claude 브리지 연결 · 자동 분석 · 프로젝트 관리</p></div>
         <div class="inline"><button class="btn" id="admReload">새로고침</button><button class="btn" id="admLogout">로그아웃</button></div>
       </div>
       ${s.isDefaultPassword ? `<div class="alert warn" style="margin-bottom:14px">관리자 비밀번호가 기본값(1234)입니다. 아래에서 변경하세요.</div>` : ''}
-      <div class="admin-grid">
-        <section class="card panel">
-          <h3>Claude CLI 연결 ${c.available ? '<span class="badge ok">연결됨</span>' : '<span class="badge danger">연결 안 됨</span>'}</h3>
+      <section class="card panel" style="margin-bottom:14px">
+        <h3>Claude 브리지 ${b.online ? (b.claudeAvailable ? '<span class="badge ok">연결됨 · 분석 가능</span>' : '<span class="badge warn">연결됨 · Claude CLI 없음</span>') : '<span class="badge danger">꺼져 있음</span>'}</h3>
+        <p class="small muted" style="margin-top:0">서버는 Cloudflare에서 항상 실행되지만, AI 분석은 관리자 PC의 <b>Claude CLI</b>로 합니다.
+          관리자 PC에서 <b>브리지</b>를 실행해 두면 서버에 자동으로 연결되어, 학생이 프로젝트를 등록할 때마다 분석해 결과를 올립니다.
+          브리지가 꺼져 있는 동안 등록된 프로젝트는 대기열에 쌓였다가 브리지를 켜면 차례로 분석됩니다.</p>
+        <div class="admin-grid">
           <dl class="kv">
-            <dt>버전</dt><dd>${esc(c.version || '-')}</dd>
-            <dt>명령어</dt><dd><code>${esc(s.settings.claudeCommand)}</code></dd>
-            <dt>모델</dt><dd>${esc(s.settings.claudeModel || '기본값 (CLI 설정)')}</dd>
-            <dt>마지막 확인</dt><dd>${c.checkedAt ? new Date(c.checkedAt).toLocaleString('ko-KR') : '-'}</dd>
-            ${c.error ? `<dt>오류</dt><dd class="small" style="color:var(--danger)">${esc(c.error)}</dd>` : ''}
+            <dt>상태</dt><dd>${b.online ? '실행 중' : '꺼짐'}${b.lastSeen ? ` <span class="small muted">(마지막 접속 ${new Date(b.lastSeen).toLocaleString('ko-KR')})</span>` : ''}</dd>
+            <dt>브리지 PC</dt><dd>${esc(b.host || '-')}</dd>
+            <dt>Claude CLI</dt><dd>${b.claudeVersion ? esc(b.claudeVersion) : b.claudeError ? `<span style="color:var(--danger)">${esc(b.claudeError)}</span>` : '-'}</dd>
+            <dt>지금 분석 중</dt><dd>${cur ? esc(cur.title || cur.repo) : '-'}</dd>
           </dl>
-          <p class="small muted">서버를 실행하면 이 컴퓨터의 <code>claude</code> CLI를 자동으로 찾아 연결합니다. 학생이 프로젝트를 등록하면 순서대로 분석해 요약을 표시합니다. CLI가 없거나 로그인되지 않았다면 터미널에서 <code>claude</code>를 한 번 실행해 로그인하세요.</p>
-          <div class="inline">
-            <button class="btn sm" id="admCheck">연결 다시 확인</button>
-            <button class="btn sm" id="admTest">응답 테스트</button>
+          <div>
+            <div class="inline">
+              <button class="btn sm primary" id="admTest" ${b.online ? '' : 'disabled'}>응답 테스트</button>
+              <span class="small muted">${b.online ? '브리지를 통해 Claude에게 짧은 질문을 보냅니다.' : '브리지를 실행하면 테스트할 수 있습니다.'}</span>
+            </div>
+            <div id="testOut">${t ? `<div class="log">${t.status === 'done' ? `✅ 마지막 테스트 응답 (${((t.ms || 0) / 1000).toFixed(1)}초): ${esc(t.output)}` : t.status === 'failed' ? `❌ ${esc(t.error)}` : '<span class="spinner"></span> 테스트 대기 중… (브리지가 받아가면 처리됩니다)'}</div>` : ''}</div>
           </div>
-          <div id="testOut"></div>
-        </section>
-
+        </div>
+        <h4 style="margin:18px 0 6px">브리지 실행 방법 (관리자 PC)</h4>
+        <ol class="small" style="margin:0;padding-left:1.3em;line-height:1.9">
+          <li>이 저장소(<a href="https://github.com/samcho93/proMan" target="_blank" rel="noopener">github.com/samcho93/proMan</a>)를 내려받고, Node.js와 Claude CLI(<code>claude</code>)를 설치·로그인합니다.</li>
+          <li>${s.bridgeToken ? '아래 <b>명령 복사</b>로 실행하거나, <code>start-bridge.bat</code>을 실행하고 서버 주소·토큰을 입력합니다(처음 한 번만).' : '먼저 <b>브리지 토큰 만들기</b>를 누르세요.'}</li>
+          <li>브리지 창을 켜 두는 동안 자동으로 분석합니다. (끄려면 Ctrl+C)</li>
+        </ol>
+        <div style="margin-top:10px">
+          <div class="field-label">서버 주소</div>
+          <div class="inline"><code class="log" style="margin:0;flex:1">${esc(server)}</code><button class="btn sm" data-copy="${esc(server)}">복사</button></div>
+          <div class="field-label" style="margin-top:10px">브리지 토큰 <span class="small muted">(외부에 공개하지 마세요)</span></div>
+          <div class="inline">
+            ${s.bridgeToken ? `<code class="log" style="margin:0;flex:1" id="tokBox">${esc(s.bridgeToken.slice(0, 8))}••••••••••••</code><button class="btn sm" id="tokShow">보기</button><button class="btn sm" data-copy="${esc(s.bridgeToken)}">복사</button>` : ''}
+            <button class="btn sm ${s.bridgeToken ? 'danger' : 'primary'}" id="tokNew">${s.bridgeToken ? '토큰 다시 만들기' : '브리지 토큰 만들기'}</button>
+          </div>
+          ${tokenCmd ? `<div class="field-label" style="margin-top:10px">실행 명령 (프로젝트 폴더에서)</div>
+          <div class="inline"><code class="log" style="margin:0;flex:1">node bridge/bridge.js --server ${esc(server)} --token ••••</code><button class="btn sm" data-copy="${esc(tokenCmd)}">명령 복사</button></div>` : ''}
+        </div>
+      </section>
+      <div class="admin-grid">
         <section class="card panel">
           <h3>자동 분석</h3>
           <label class="switch"><input type="checkbox" id="admAuto" ${s.settings.autoAnalyze ? 'checked' : ''}/> 등록 시 자동으로 Claude 분석</label>
           <dl class="kv" style="margin-top:14px">
             <dt>전체</dt><dd>${total}개</dd>
             <dt>분석 완료</dt><dd>${counts.done || 0}개</dd>
-            <dt>대기 / 진행</dt><dd>${(counts.pending || 0)} / ${(counts.running || 0)} ${cur ? `<span class="small muted">— 지금: ${esc(cur.title || cur.repo)}</span>` : ''}</dd>
+            <dt>대기 / 진행</dt><dd>${(counts.pending || 0)} / ${(counts.running || 0)}</dd>
             <dt>실패</dt><dd>${counts.failed || 0}개</dd>
             <dt>분석 안 함</dt><dd>${counts.none || 0}개</dd>
+            <dt>README 대기</dt><dd>${s.fetchPending || 0}개 <span class="small muted">(GitHub 한도로 못 가져와 브리지가 대신 가져올 항목)</span></dd>
           </dl>
           <div class="inline" style="margin-top:12px">
             <button class="btn sm primary" id="admMissing">미분석·실패 항목 분석</button>
             <button class="btn sm" id="admAll">전체 다시 분석</button>
           </div>
           <div style="margin-top:16px">
-            <label class="field-label" for="admModel">모델 (선택)</label>
+            <label class="field-label" for="admModel">Claude 모델 (선택)</label>
             <div class="inline">
               <input class="input" id="admModel" style="flex:1;min-width:140px" placeholder="비우면 CLI 기본값 (예: sonnet, opus, haiku)" value="${esc(s.settings.claudeModel)}" />
-            </div>
-            <label class="field-label" for="admCmd" style="margin-top:10px">CLI 명령어 / 경로</label>
-            <div class="inline">
-              <input class="input" id="admCmd" style="flex:1;min-width:140px" value="${esc(s.settings.claudeCommand)}" />
               <button class="btn sm" id="admSaveCfg">저장</button>
             </div>
           </div>
@@ -811,16 +836,11 @@
             </div>
             <div class="form-actions" style="margin:0"><button class="btn primary sm">변경</button></div>
           </form>
-        </section>
-
-        <section class="card panel">
-          <h3>서버 정보</h3>
+          <h3 style="margin-top:22px">서버 정보</h3>
           <dl class="kv">
-            <dt>포트</dt><dd>${s.server.port}</dd>
-            <dt>접속 주소</dt><dd>${[`http://localhost:${s.server.port}`, ...s.server.addresses.map((a) => `http://${a}:${s.server.port}`)].map((u) => `<code>${esc(u)}</code>`).join('<br>')}</dd>
-            <dt>GitHub 토큰</dt><dd>${s.githubToken ? '<span class="badge ok">사용 중</span>' : '<span class="badge">없음</span> <span class="small muted">(시간당 60회 제한)</span>'}</dd>
+            <dt>접속 주소</dt><dd><code>${esc(server)}</code></dd>
+            <dt>GitHub 토큰</dt><dd>${s.githubToken ? '<span class="badge ok">사용 중</span>' : '<span class="badge">없음</span> <span class="small muted">(한도 초과 시 브리지가 대신 가져옴)</span>'}</dd>
           </dl>
-          <p class="small muted">같은 네트워크의 학생은 위 주소로 접속합니다. GitHub Pages 화면에서 쓰려면 https 터널 주소를 <b>서버 주소 설정</b>에 입력하세요.</p>
         </section>
       </div>
 
@@ -855,23 +875,43 @@
       ssSet('proman.admin', null);
       renderAdmin(app);
     };
-    $('#admCheck').onclick = async (e) => {
-      e.target.disabled = true;
-      try { await api('/api/admin/claude/check', { method: 'POST', admin: true }); } catch (err) { toast(err.message, true); }
-      reload();
+    $$('[data-copy]').forEach((btn) => (btn.onclick = async () => {
+      try { await navigator.clipboard.writeText(btn.dataset.copy); toast('복사했습니다.'); }
+      catch { prompt('아래 내용을 복사하세요', btn.dataset.copy); }
+    }));
+    if ($('#tokShow')) $('#tokShow').onclick = () => { $('#tokBox').textContent = s.bridgeToken; };
+    $('#tokNew').onclick = async () => {
+      if (s.bridgeToken && !confirm('새 토큰을 만들면 기존 토큰으로 실행 중인 브리지는 연결이 끊깁니다. 계속할까요?')) return;
+      try { await api('/api/admin/bridge/token', { method: 'POST', admin: true }); toast('브리지 토큰을 만들었습니다.'); reload(); }
+      catch (err) { toast(err.message, true); }
     };
     $('#admTest').onclick = async (e) => {
-      e.target.disabled = true;
-      $('#testOut').innerHTML = `<div class="log"><span class="spinner"></span> Claude에게 질문 보내는 중… (최대 2분)</div>`;
+      const btn = e.currentTarget;
+      btn.disabled = true;
       try {
-        const r = await api('/api/admin/claude/test', { method: 'POST', admin: true });
-        $('#testOut').innerHTML = r.ok
-          ? `<div class="log">✅ 응답 (${(r.ms / 1000).toFixed(1)}초): ${esc(r.output)}</div>`
-          : `<div class="log" style="color:var(--danger)">❌ ${esc(r.error)}</div>`;
+        await api('/api/admin/bridge/test', { method: 'POST', admin: true });
+        $('#testOut').innerHTML = `<div class="log"><span class="spinner"></span> 브리지로 테스트를 보냈습니다. 응답을 기다리는 중…</div>`;
+        const t0 = Date.now();
+        const poll = async () => {
+          if (route().path !== 'admin' || !$('#testOut')) return;
+          let st;
+          try { st = await api('/api/admin/status', { admin: true }); } catch { return; }
+          const tt = st.test;
+          if (tt && (tt.status === 'done' || tt.status === 'failed')) {
+            $('#testOut').innerHTML = tt.status === 'done'
+              ? `<div class="log">✅ 응답 (${(tt.ms / 1000).toFixed(1)}초): ${esc(tt.output)}</div>`
+              : `<div class="log" style="color:var(--danger)">❌ ${esc(tt.error)}</div>`;
+            btn.disabled = false;
+          } else if (Date.now() - t0 > 150000) {
+            $('#testOut').innerHTML = `<div class="log" style="color:var(--danger)">응답이 없습니다. 브리지 창의 메시지를 확인하세요.</div>`;
+            btn.disabled = false;
+          } else setTimeout(poll, 2500);
+        };
+        setTimeout(poll, 2500);
       } catch (err) {
         $('#testOut').innerHTML = `<div class="log" style="color:var(--danger)">${esc(err.message)}</div>`;
+        btn.disabled = false;
       }
-      e.target.disabled = false;
     };
     $('#admAuto').onchange = async (e) => {
       try {
@@ -881,7 +921,7 @@
     };
     $('#admSaveCfg').onclick = async () => {
       try {
-        await api('/api/admin/settings', { method: 'PUT', admin: true, body: { claudeModel: $('#admModel').value, claudeCommand: $('#admCmd').value } });
+        await api('/api/admin/settings', { method: 'PUT', admin: true, body: { claudeModel: $('#admModel').value } });
         toast('저장했습니다.');
         reload();
       } catch (err) { toast(err.message, true); }

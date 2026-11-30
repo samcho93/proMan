@@ -1,4 +1,4 @@
-// GitHub 저장소 / GitHub Pages 정보 수집
+// GitHub 저장소 / GitHub Pages 정보 수집 (Cloudflare Worker와 Node 브리지에서 함께 사용)
 const API = 'https://api.github.com';
 
 export class GithubError extends Error {
@@ -51,22 +51,29 @@ export function parseGithubUrl(input) {
   return null;
 }
 
-function headers(accept = 'application/vnd.github+json') {
-  const h = { 'User-Agent': 'proMan-project-gallery', Accept: accept, 'X-GitHub-Api-Version': '2022-11-28' };
-  if (process.env.GITHUB_TOKEN) h.Authorization = `Bearer ${process.env.GITHUB_TOKEN}`;
+function headers(token) {
+  const h = { 'User-Agent': 'proMan-project-gallery', Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
+  if (token) h.Authorization = `Bearer ${token}`;
   return h;
 }
 
-async function gh(pathname) {
+function b64ToUtf8(b64) {
+  const bin = atob(String(b64).replace(/\s+/g, ''));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+async function gh(pathname, token) {
   let res;
   try {
-    res = await fetch(API + pathname, { headers: headers(), signal: AbortSignal.timeout(15000) });
+    res = await fetch(API + pathname, { headers: headers(token), signal: AbortSignal.timeout(15000) });
   } catch (e) {
     throw new GithubError('GitHub에 연결할 수 없습니다 (네트워크 확인)', 502);
   }
   if (res.status === 404) return null;
   if (res.status === 403 || res.status === 429) {
-    throw new GithubError('GitHub API 요청 한도를 초과했습니다. 잠시 후 다시 시도하세요. (서버에 GITHUB_TOKEN 설정 시 한도 증가)', 429);
+    throw new GithubError('GitHub API 요청 한도를 초과했습니다. (GITHUB_TOKEN 설정 시 한도 증가)', 429);
   }
   if (!res.ok) throw new GithubError(`GitHub API 오류 (${res.status})`, 502);
   return res.json();
@@ -134,7 +141,8 @@ export async function fetchPageText(pageUrl) {
  * 저장소/페이지 정보를 모은다. 저장소가 없으면 GithubError(404)를 던진다.
  * 일시적인 오류(한도 초과 등)는 fetchError 에 기록하고 가능한 만큼 반환한다.
  */
-export async function collectRepoData(parsed) {
+export async function collectRepoData(parsed, { token } = {}) {
+  const g = (p) => gh(p, token);
   const out = {
     owner: parsed.owner,
     repo: parsed.repo,
@@ -154,10 +162,10 @@ export async function collectRepoData(parsed) {
 
   let info = null;
   try {
-    info = await gh(`/repos/${parsed.owner}/${parsed.repo}`);
+    info = await g(`/repos/${parsed.owner}/${parsed.repo}`);
     if (!info && parsed.type === 'pages' && parsed.rootRepo && parsed.repo !== parsed.rootRepo) {
       // owner.github.io/some-path 가 실제로는 루트 사이트의 하위 경로인 경우
-      info = await gh(`/repos/${parsed.owner}/${parsed.rootRepo}`);
+      info = await g(`/repos/${parsed.owner}/${parsed.rootRepo}`);
     }
   } catch (e) {
     if (parsed.type === 'repo') throw e;
@@ -180,9 +188,9 @@ export async function collectRepoData(parsed) {
     out.readmeBranch = info.default_branch || 'main';
 
     try {
-      const rd = await gh(`/repos/${out.owner}/${out.repo}/readme`);
+      const rd = await g(`/repos/${out.owner}/${out.repo}/readme`);
       if (rd && rd.content) {
-        out.readme = Buffer.from(rd.content, rd.encoding || 'base64').toString('utf8');
+        out.readme = b64ToUtf8(rd.content);
         out.readmePath = rd.path || 'README.md';
       }
     } catch (e) {
@@ -190,7 +198,7 @@ export async function collectRepoData(parsed) {
     }
 
     try {
-      const tree = await gh(
+      const tree = await g(
         `/repos/${out.owner}/${out.repo}/git/trees/${encodeURIComponent(out.readmeBranch)}?recursive=1`
       );
       if (tree && Array.isArray(tree.tree)) {

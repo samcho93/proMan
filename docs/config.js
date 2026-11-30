@@ -1,7 +1,6 @@
-// GitHub Pages 등 다른 주소에서 이 화면을 열 때 사용할 서버 주소.
-// - 서버(npm start)가 직접 제공하는 화면에서는 이 값과 관계없이 같은 주소의 서버를 사용합니다.
-// - 화면 오른쪽 위 [서버 설정]이나 주소 뒤 ?server=https://... 로 바꿀 수 있습니다(브라우저에 저장).
-// - GitHub Pages(https)에서는 http://localhost 또는 https 주소(예: cloudflared 터널)만 연결할 수 있습니다.
+// GitHub Pages 등 다른 주소에서 이 화면을 열 때 연결할 서버(Cloudflare Worker) 주소.
+// - Worker 주소(https://proman.samdori93.workers.dev)로 직접 접속하면 같은 주소의 서버를 사용합니다.
+// - 로컬 테스트 서버(npm run dev → http://localhost:8787)에 붙이려면 화면 오른쪽 위 [서버 상태] 버튼에서 바꿀 수 있습니다.
 window.PROMAN_CONFIG = {
-  apiBase: 'http://localhost:3000',
+  apiBase: 'https://proman.samdori93.workers.dev',
 };
