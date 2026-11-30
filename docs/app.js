@@ -1,0 +1,967 @@
+/* AI응용SW과 프로젝트 갤러리 - 프론트엔드 (빌드 도구 없이 동작) */
+(() => {
+  'use strict';
+
+  // ───────── 서버 주소 결정 ─────────
+  const CFG = window.PROMAN_CONFIG || {};
+  const LS_SERVER = 'proman.server';
+  const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
+  const lsSet = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} };
+  const ssGet = (k) => { try { return sessionStorage.getItem(k); } catch { return null; } };
+  const ssSet = (k, v) => { try { v == null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch {} };
+
+  const qsServer = new URLSearchParams(location.search).get('server');
+  if (qsServer) lsSet(LS_SERVER, qsServer);
+  const servedByServer = !location.hostname.endsWith('github.io') && location.protocol !== 'file:';
+
+  function apiBase() {
+    const saved = lsGet(LS_SERVER);
+    if (saved) return saved.replace(/\/+$/, '');
+    if (servedByServer) return '';
+    return String(CFG.apiBase || 'http://localhost:3000').replace(/\/+$/, '');
+  }
+  function apiBaseLabel() {
+    return apiBase() || location.origin;
+  }
+
+  // ───────── 상수 ─────────
+  const FIELDS = [
+    '웹 프론트엔드', '웹 풀스택', '백엔드/API', '모바일 앱', 'AI/머신러닝', '딥러닝/컴퓨터비전',
+    '자연어처리/LLM', '데이터 분석/시각화', 'IoT/임베디드', '게임', '자동화/업무도구', '기타',
+  ];
+  const STATUS = {
+    none: { t: 'AI 분석 대기 안 함', c: '' },
+    pending: { t: 'AI 분석 대기', c: 'warn' },
+    running: { t: 'AI 분석 중', c: 'warn' },
+    done: { t: 'AI 분석 완료', c: 'ok' },
+    failed: { t: 'AI 분석 실패', c: 'danger' },
+  };
+
+  // ───────── 상태 ─────────
+  const state = {
+    server: 'unknown', // unknown | ok | down
+    health: null,
+    projects: [],
+    loaded: false,
+    filter: { q: '', cohort: '', field: '', sort: 'new' },
+    adminToken: ssGet('proman.admin'),
+    adminStatus: null,
+    detailTimer: null,
+  };
+
+  // ───────── 유틸 ─────────
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+  const esc = (s) =>
+    String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
+  const cohortLabel = (y, t) => `${String(y).slice(-2)}년 ${t}기`;
+  const fmtDate = (iso) => {
+    if (!iso) return '';
+    const d = new Date(iso);
+    return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`;
+  };
+  const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
+
+  class ServerDownError extends Error {}
+
+  async function api(path, { method = 'GET', body, admin = false } = {}) {
+    const headers = {};
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (admin && state.adminToken) headers.Authorization = `Bearer ${state.adminToken}`;
+    let res;
+    try {
+      res = await fetch(apiBase() + path, {
+        method,
+        headers,
+        body: body !== undefined ? JSON.stringify(body) : undefined,
+        signal: AbortSignal.timeout ? AbortSignal.timeout(60000) : undefined,
+      });
+    } catch (e) {
+      setServer('down');
+      throw new ServerDownError('서버가 켜져 있지 않습니다.');
+    }
+    setServer('ok');
+    let data = null;
+    try { data = await res.json(); } catch {}
+    if (!res.ok) {
+      if (res.status === 401 && admin) {
+        state.adminToken = null;
+        ssSet('proman.admin', null);
+      }
+      const err = new Error((data && data.error) || `요청 실패 (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  let toastTimer;
+  function toast(msg, isError = false) {
+    const el = $('#toast');
+    el.textContent = msg;
+    el.className = 'toast' + (isError ? ' error' : '');
+    el.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => (el.hidden = true), 3200);
+  }
+
+  function setServer(s) {
+    if (state.server === s) return;
+    const prev = state.server;
+    state.server = s;
+    const pill = $('#serverPill');
+    pill.classList.toggle('ok', s === 'ok');
+    pill.classList.toggle('down', s === 'down');
+    $('.label', pill).textContent = s === 'ok' ? '서버 연결됨' : s === 'down' ? '서버 꺼짐' : '확인 중';
+    if (s === 'down') {
+      closeModal();
+      render();
+    } else if (prev === 'down' && s === 'ok') {
+      loadProjects().then(render);
+    }
+  }
+
+  async function checkHealth() {
+    try {
+      state.health = await api('/api/health');
+    } catch {}
+  }
+
+  // ───────── 라우팅 ─────────
+  function route() {
+    const h = location.hash.replace(/^#/, '') || '/';
+    const [path, id] = h.split('/').filter(Boolean);
+    return { path: path || 'list', id };
+  }
+
+  function render() {
+    const r = route();
+    $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === r.path || (r.path === 'p' && a.dataset.nav === 'list')));
+    const app = $('#app');
+    if (state.server === 'down') {
+      app.innerHTML = downView();
+      bindDown();
+      return;
+    }
+    if (r.path === 'register') return renderRegister(app);
+    if (r.path === 'admin') return renderAdmin(app);
+    renderList(app);
+    if (r.path === 'p' && r.id) openDetail(Number(r.id), false);
+  }
+
+  // ───────── 서버 꺼짐 화면 ─────────
+  function downView() {
+    return `
+      <section class="card down-box">
+        <div class="down-icon" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18.36 6.64A9 9 0 1 1 5.64 6.64"/><path d="M12 2v10"/></svg>
+        </div>
+        <h2>서버가 켜져 있지 않습니다</h2>
+        <p>프로젝트 목록과 등록 기능은 서버가 실행 중일 때만 사용할 수 있습니다.</p>
+        <p>담당 선생님(관리자)께 서버 실행을 요청하거나, 잠시 후 다시 시도하세요.</p>
+        <p class="small">연결 시도 주소: <code>${esc(apiBaseLabel())}</code></p>
+        <div class="down-actions">
+          <button class="btn primary" id="retryBtn">다시 연결</button>
+          <button class="btn" id="serverCfgBtn">서버 주소 설정</button>
+        </div>
+        <p class="small muted" style="margin-top:14px">10초마다 자동으로 다시 연결을 시도합니다.</p>
+      </section>`;
+  }
+  function bindDown() {
+    $('#retryBtn').onclick = async () => {
+      $('#retryBtn').disabled = true;
+      await checkHealth();
+      if (state.server === 'down') {
+        toast('아직 서버에 연결할 수 없습니다.', true);
+        $('#retryBtn').disabled = false;
+      }
+    };
+    $('#serverCfgBtn').onclick = openServerConfig;
+  }
+
+  function openServerConfig() {
+    const cur = lsGet(LS_SERVER) || '';
+    openModal(`
+      <div class="pad">
+        <h2 id="modalTitle" style="margin:0 0 6px;font-size:19px">서버 주소 설정</h2>
+        <p class="muted small" style="margin:0 0 14px">현재 연결: <code>${esc(apiBaseLabel())}</code> · ${state.server === 'ok' ? '<span class="badge ok">연결됨</span>' : state.server === 'down' ? '<span class="badge danger">연결 안 됨</span>' : ''}</p>
+        <label class="field-label" for="srvInput">서버 주소</label>
+        <input class="input" id="srvInput" placeholder="${servedByServer ? '비워 두면 지금 접속한 서버 사용' : 'http://localhost:3000'}" value="${esc(cur)}" />
+        <p class="field-help">예) <code>http://localhost:3000</code>, <code>https://xxxx.trycloudflare.com</code><br>
+        GitHub Pages(https)에서는 <b>localhost</b> 또는 <b>https</b> 서버 주소만 연결됩니다. 같은 교실 네트워크에서는 <code>http://서버IP:3000</code>으로 직접 접속하세요.</p>
+        <div class="form-actions">
+          <button class="btn" data-close>취소</button>
+          <button class="btn" id="srvReset">기본값</button>
+          <button class="btn primary" id="srvSave">저장 후 연결</button>
+        </div>
+      </div>`, true);
+    $('#srvSave').onclick = async () => {
+      const v = $('#srvInput').value.trim();
+      if (v && !/^https?:\/\/[^\s]+$/i.test(v)) return toast('http:// 또는 https:// 로 시작하는 주소를 입력하세요.', true);
+      lsSet(LS_SERVER, v || null);
+      closeModal();
+      state.server = 'unknown';
+      await boot();
+    };
+    $('#srvReset').onclick = async () => {
+      lsSet(LS_SERVER, null);
+      closeModal();
+      state.server = 'unknown';
+      await boot();
+    };
+  }
+
+  // ───────── 목록 ─────────
+  async function loadProjects() {
+    try {
+      const d = await api('/api/projects');
+      state.projects = d.projects || [];
+      state.loaded = true;
+    } catch (e) {
+      if (!(e instanceof ServerDownError)) toast(e.message, true);
+    }
+  }
+
+  function cohortsOf(list) {
+    const set = new Map();
+    for (const p of list) set.set(`${p.cohortYear}-${p.cohortTerm}`, { y: p.cohortYear, t: p.cohortTerm });
+    return [...set.values()].sort((a, b) => b.y - a.y || b.t - a.t);
+  }
+  function fieldsOf(list) {
+    return [...new Set(list.map((p) => p.field))].sort((a, b) => a.localeCompare(b, 'ko'));
+  }
+
+  function filtered() {
+    const { q, cohort, field, sort } = state.filter;
+    const qq = q.trim().toLowerCase();
+    let list = state.projects.filter((p) => {
+      if (cohort && `${p.cohortYear}-${p.cohortTerm}` !== cohort) return false;
+      if (field && p.field !== field) return false;
+      if (qq) {
+        const hay = [p.name, p.title, p.repo, p.owner, p.summary, p.field, p.aiOneliner, p.language, (p.topics || []).join(' ')]
+          .join(' ')
+          .toLowerCase();
+        if (!qq.split(/\s+/).every((w) => hay.includes(w))) return false;
+      }
+      return true;
+    });
+    const byName = (a, b) => a.name.localeCompare(b.name, 'ko');
+    const byCohort = (a, b) => b.cohortYear - a.cohortYear || b.cohortTerm - a.cohortTerm;
+    const sorters = {
+      new: (a, b) => b.id - a.id,
+      old: (a, b) => a.id - b.id,
+      name: (a, b) => byName(a, b) || b.id - a.id,
+      nameDesc: (a, b) => -byName(a, b) || b.id - a.id,
+      field: (a, b) => a.field.localeCompare(b.field, 'ko') || byName(a, b),
+      cohort: (a, b) => byCohort(a, b) || byName(a, b),
+    };
+    return list.sort(sorters[sort] || sorters.new);
+  }
+
+  function renderList(app) {
+    const cohorts = cohortsOf(state.projects);
+    const fields = fieldsOf(state.projects);
+    const f = state.filter;
+    app.innerHTML = `
+      <div class="hero">
+        <div>
+          <h1 class="page-title">기수별 프로젝트</h1>
+          <p class="page-sub" style="margin:0">선배·동기들의 프로젝트를 둘러보고 참고하세요. 항목을 누르면 README와 AI 요약을 볼 수 있습니다.</p>
+        </div>
+        <div class="stats">
+          <div class="stat"><b>${state.projects.length}</b><span>전체 프로젝트</span></div>
+          <div class="stat"><b>${cohorts.length}</b><span>기수</span></div>
+          <div class="stat"><b>${fields.length}</b><span>분야</span></div>
+        </div>
+      </div>
+      <div class="card toolbar" role="search">
+        <div class="search">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+          <input class="input" id="q" type="search" placeholder="이름·별명, 프로젝트명, 기술로 검색" value="${esc(f.q)}" aria-label="검색" />
+        </div>
+        <select class="input" id="fCohort" aria-label="기수">
+          <option value="">전체 기수</option>
+          ${cohorts.map((c) => `<option value="${c.y}-${c.t}" ${f.cohort === `${c.y}-${c.t}` ? 'selected' : ''}>${cohortLabel(c.y, c.t)}</option>`).join('')}
+        </select>
+        <select class="input" id="fField" aria-label="분야">
+          <option value="">전체 분야</option>
+          ${fields.map((x) => `<option ${f.field === x ? 'selected' : ''}>${esc(x)}</option>`).join('')}
+        </select>
+        <select class="input" id="fSort" aria-label="정렬">
+          ${[
+            ['new', '최근 등록순'], ['old', '오래된 등록순'], ['name', '이름순 (가나다)'], ['nameDesc', '이름 역순'],
+            ['field', '분야순'], ['cohort', '기수순'],
+          ].map(([v, t]) => `<option value="${v}" ${f.sort === v ? 'selected' : ''}>${t}</option>`).join('')}
+        </select>
+      </div>
+      ${cohorts.length > 1 ? `<div class="chips">
+        <button class="chip ${!f.cohort ? 'active' : ''}" data-cohort="">전체</button>
+        ${cohorts.map((c) => `<button class="chip ${f.cohort === `${c.y}-${c.t}` ? 'active' : ''}" data-cohort="${c.y}-${c.t}">${cohortLabel(c.y, c.t)}</button>`).join('')}
+      </div>` : ''}
+      <div id="listArea"></div>`;
+
+    $('#q').addEventListener('input', debounce((e) => { state.filter.q = e.target.value; drawRows(); }, 150));
+    $('#fCohort').onchange = (e) => { state.filter.cohort = e.target.value; renderList(app); };
+    $('#fField').onchange = (e) => { state.filter.field = e.target.value; drawRows(); };
+    $('#fSort').onchange = (e) => { state.filter.sort = e.target.value; drawRows(); };
+    $$('.chip[data-cohort]').forEach((b) => (b.onclick = () => { state.filter.cohort = b.dataset.cohort; renderList(app); }));
+    drawRows();
+  }
+
+  function rowHtml(p) {
+    const st = STATUS[p.analysisStatus] || STATUS.none;
+    return `
+      <article class="card row" tabindex="0" data-id="${p.id}" aria-label="${esc(p.title || p.repo)} 상세 보기">
+        <div class="row-cohort">
+          <span class="badge cohort">${cohortLabel(p.cohortYear, p.cohortTerm)}</span>
+          <span class="badge field">${esc(p.field)}</span>
+        </div>
+        <div class="row-main">
+          <div class="row-title"><strong>${esc(p.title || p.repo || '프로젝트')}</strong><span class="by">· ${esc(p.name)}</span>
+            ${p.language ? `<span class="badge">${esc(p.language)}</span>` : ''}</div>
+          <div class="row-desc">${esc(p.summary)}</div>
+          ${p.aiOneliner ? `<div class="row-ai"><span class="ai-tag">AI</span><span>${esc(p.aiOneliner)}</span></div>` : ''}
+        </div>
+        <div class="row-side">
+          <div class="row-links">
+            ${p.repoUrl ? `<a class="btn sm" href="${esc(p.repoUrl)}" target="_blank" rel="noopener noreferrer" data-stop>GitHub</a>` : ''}
+            ${p.pagesUrl ? `<a class="btn sm" href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer" data-stop>웹페이지</a>` : ''}
+          </div>
+          <div class="row-meta">${p.analysisStatus === 'done' ? '' : `<span class="badge ${st.c}">${st.t}</span> `}${fmtDate(p.createdAt)}</div>
+        </div>
+      </article>`;
+  }
+
+  function drawRows() {
+    const area = $('#listArea');
+    if (!area) return;
+    if (!state.loaded) {
+      area.innerHTML = `<div class="empty"><span class="spinner"></span> 불러오는 중…</div>`;
+      return;
+    }
+    const list = filtered();
+    if (!state.projects.length) {
+      area.innerHTML = `<div class="card empty">아직 등록된 프로젝트가 없습니다.<br><br><a class="btn primary" href="#/register">첫 프로젝트 등록하기</a></div>`;
+      return;
+    }
+    if (!list.length) {
+      area.innerHTML = `<div class="card empty">조건에 맞는 프로젝트가 없습니다.</div>`;
+      return;
+    }
+    area.innerHTML = `<p class="result-info">${list.length}개 프로젝트</p><div class="rows">${list.map(rowHtml).join('')}</div>`;
+    $$('.row', area).forEach((el) => {
+      const open = (e) => {
+        if (e.target.closest('[data-stop]')) return;
+        location.hash = `#/p/${el.dataset.id}`;
+      };
+      el.addEventListener('click', open);
+      el.addEventListener('keydown', (e) => { if (e.key === 'Enter') open(e); });
+    });
+  }
+
+  // ───────── 모달 ─────────
+  function openModal(html, narrow = false) {
+    const m = $('#modal');
+    $('#modalBody').innerHTML = html;
+    $('.modal-panel', m).classList.toggle('narrow', narrow);
+    m.hidden = false;
+    document.body.style.overflow = 'hidden';
+    $$('[data-close]', m).forEach((b) => (b.onclick = closeModal));
+    const first = $('input, button.primary, .close', $('#modalBody'));
+    if (first) setTimeout(() => first.focus(), 30);
+  }
+  function closeModal() {
+    const m = $('#modal');
+    if (m.hidden) return;
+    m.hidden = true;
+    document.body.style.overflow = '';
+    clearTimeout(state.detailTimer);
+    if (route().path === 'p') history.replaceState(null, '', '#/');
+  }
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeModal(); });
+
+  // 비밀번호 확인 모달 → Promise<string|null>
+  function askPassword(title, desc) {
+    return new Promise((resolve) => {
+      openModal(`
+        <form class="pad" id="pwForm">
+          <h2 id="modalTitle" style="margin:0 0 6px;font-size:19px">${esc(title)}</h2>
+          <p class="muted small" style="margin:0 0 14px">${esc(desc)}</p>
+          <input class="input" id="pwInput" type="password" autocomplete="current-password" placeholder="비밀번호" required />
+          <div id="pwErr"></div>
+          <div class="form-actions"><button type="button" class="btn" id="pwCancel">취소</button><button class="btn primary">확인</button></div>
+        </form>`, true);
+      let done = false;
+      const finish = (v) => { if (!done) { done = true; resolve(v); } };
+      $('#pwCancel').onclick = () => { closeModal(); finish(null); };
+      $$('[data-close]', $('#modal')).forEach((b) => (b.onclick = () => { closeModal(); finish(null); }));
+      $('#pwForm').onsubmit = (e) => { e.preventDefault(); finish($('#pwInput').value); };
+    });
+  }
+
+  // ───────── 상세 ─────────
+  async function openDetail(id, push = true) {
+    if (push) location.hash = `#/p/${id}`;
+    openModal(`<div class="pad empty"><span class="spinner"></span> 불러오는 중…</div>`);
+    let d;
+    try {
+      d = await api(`/api/projects/${id}`);
+    } catch (e) {
+      if (e instanceof ServerDownError) return;
+      $('#modalBody').innerHTML = `<div class="pad"><div class="alert error">${esc(e.message)}</div><div class="form-actions"><button class="btn" data-close>닫기</button></div></div>`;
+      $$('[data-close]', $('#modal')).forEach((b) => (b.onclick = closeModal));
+      return;
+    }
+    drawDetail(d.project, 'ai', d.queuePosition);
+  }
+
+  function drawDetail(p, tab, queuePos) {
+    const hasPreview = !!p.pagesUrl;
+    const tabs = [['ai', 'AI 분석 요약'], ['readme', 'README'], ...(hasPreview ? [['web', '웹페이지 미리보기']] : [])];
+    if (!tabs.find((t) => t[0] === tab)) tab = 'ai';
+    $('#modalBody').innerHTML = `
+      <div class="detail-head">
+        <button class="close" data-close aria-label="닫기">×</button>
+        <div class="detail-meta">
+          <span class="badge cohort">${cohortLabel(p.cohortYear, p.cohortTerm)}</span>
+          <span class="badge field">${esc(p.field)}</span>
+          ${p.language ? `<span class="badge">${esc(p.language)}</span>` : ''}
+          ${(p.topics || []).slice(0, 5).map((t) => `<span class="badge">#${esc(t)}</span>`).join('')}
+        </div>
+        <h2 id="modalTitle">${esc(p.title || p.repo || '프로젝트')}</h2>
+        <div class="muted">등록: <b style="color:var(--text)">${esc(p.name)}</b> · ${fmtDate(p.createdAt)}${p.owner ? ` · ${esc(p.owner)}/${esc(p.repo)}` : ''}</div>
+        <p class="detail-summary">${esc(p.summary)}</p>
+        ${p.repoDesc && p.repoDesc !== p.summary ? `<p class="muted small" style="margin:4px 0 0">저장소 설명: ${esc(p.repoDesc)}</p>` : ''}
+        <div class="detail-links">
+          ${p.repoUrl ? `<a class="btn" href="${esc(p.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub 저장소 열기 ↗</a>` : ''}
+          ${p.pagesUrl ? `<a class="btn primary" href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer">웹페이지 열기 ↗</a>` : ''}
+        </div>
+      </div>
+      <div class="tabs" role="tablist">
+        ${tabs.map(([k, t]) => `<button class="tab ${k === tab ? 'active' : ''}" data-tab="${k}" role="tab" aria-selected="${k === tab}">${t}</button>`).join('')}
+      </div>
+      <div class="tab-body" id="tabBody"></div>
+      <div class="detail-foot">
+        <span class="small muted">${p.fetchedAt ? `정보 수집: ${fmtDate(p.fetchedAt)}` : ''}${p.fetchError ? ` · <span title="${esc(p.fetchError)}">일부 정보를 가져오지 못함</span>` : ''}</span>
+        <div class="inline">
+          <button class="btn sm" id="dRefresh">README 다시 가져오기</button>
+          <button class="btn sm" id="dEdit">수정</button>
+          <button class="btn sm danger" id="dDelete">삭제</button>
+        </div>
+      </div>`;
+    $$('[data-close]', $('#modal')).forEach((b) => (b.onclick = closeModal));
+    $$('.tab').forEach((b) => (b.onclick = async () => {
+      if (b.dataset.tab === 'ai' && (p.analysisStatus === 'pending' || p.analysisStatus === 'running')) {
+        try { const d = await api(`/api/projects/${p.id}`); p = d.project; queuePos = d.queuePosition; } catch {}
+      }
+      drawDetail(p, b.dataset.tab, queuePos);
+    }));
+    const body = $('#tabBody');
+
+    if (tab === 'ai') {
+      const st = STATUS[p.analysisStatus] || STATUS.none;
+      if (p.analysisStatus === 'done' && p.analysis) {
+        body.innerHTML = `<div class="ai-box">
+          ${p.aiOneliner ? `<p class="ai-oneliner">${esc(p.aiOneliner)}</p>` : ''}
+          <div class="md">${mdToHtml(p.analysis, null)}</div>
+          <p class="small muted" style="margin:14px 0 0">Claude가 README·파일 구성·웹페이지를 바탕으로 자동 작성한 요약입니다 (${fmtDate(p.analyzedAt)}). 정확하지 않을 수 있으니 원문도 확인하세요.</p>
+        </div>`;
+      } else if (p.analysisStatus === 'pending' || p.analysisStatus === 'running') {
+        body.innerHTML = `<div class="empty"><span class="spinner"></span> ${st.t}…${queuePos > 0 ? ` (앞에 ${queuePos}개 대기)` : ''}<br><span class="small">서버에서 Claude가 프로젝트를 분석하고 있습니다. 완료되면 자동으로 표시됩니다.</span></div>`;
+        clearTimeout(state.detailTimer);
+        state.detailTimer = setTimeout(async () => {
+          if ($('#modal').hidden) return;
+          try {
+            const d = await api(`/api/projects/${p.id}`);
+            const cur = $('.tab.active');
+            if (!$('#modal').hidden && cur && cur.dataset.tab === 'ai') drawDetail(d.project, 'ai', d.queuePosition);
+            if (d.project.analysisStatus === 'done') loadProjects().then(drawRows);
+          } catch {}
+        }, 4000);
+      } else if (p.analysisStatus === 'failed') {
+        body.innerHTML = `<div class="alert error">AI 분석에 실패했습니다. 관리자가 다시 분석할 수 있습니다.</div>`;
+      } else {
+        body.innerHTML = `<div class="empty">아직 AI 분석이 없습니다.<br><span class="small">관리자가 Claude 자동 분석을 켜면 요약이 표시됩니다.</span></div>`;
+      }
+    } else if (tab === 'readme') {
+      body.innerHTML = p.readme
+        ? `<div class="md">${mdToHtml(p.readme, p)}</div>`
+        : `<div class="empty">README.md 파일을 찾지 못했습니다.${p.repoUrl ? `<br><br><a class="btn" href="${esc(p.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub에서 보기 ↗</a>` : ''}</div>`;
+    } else if (tab === 'web') {
+      body.innerHTML = `
+        <p class="small muted" style="margin:0 0 10px">일부 사이트는 보안 설정 때문에 미리보기가 보이지 않을 수 있습니다. 그럴 때는 <a href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer">새 창에서 열기 ↗</a></p>
+        <iframe class="preview-frame" src="${esc(p.pagesUrl)}" loading="lazy" referrerpolicy="no-referrer"
+          sandbox="allow-scripts allow-same-origin allow-forms allow-popups allow-modals" title="웹페이지 미리보기"></iframe>`;
+    }
+
+    $('#dEdit').onclick = () => startEdit(p);
+    $('#dDelete').onclick = () => doDelete(p);
+    $('#dRefresh').onclick = () => doRefresh(p);
+  }
+
+  // 마크다운 → 안전한 HTML (README 상대 링크/이미지를 GitHub 주소로 변환)
+  function mdToHtml(md, p) {
+    let html;
+    try {
+      html = window.marked ? window.marked.parse(md, { gfm: true, breaks: false }) : `<pre>${esc(md)}</pre>`;
+    } catch {
+      html = `<pre>${esc(md)}</pre>`;
+    }
+    html = window.DOMPurify ? window.DOMPurify.sanitize(html) : `<pre>${esc(md)}</pre>`;
+    const div = document.createElement('div');
+    div.innerHTML = html;
+    const isAbs = (u) => /^[a-z][a-z0-9+.-]*:/i.test(u) || u.startsWith('//');
+    if (p && p.owner && p.repo) {
+      const branch = p.readmeBranch || 'HEAD';
+      const dir = p.readmePath && p.readmePath.includes('/') ? p.readmePath.replace(/[^/]*$/, '') : '';
+      const resolve = (u) => {
+        try { return new URL(u, `https://x.invalid/${dir}`).pathname.replace(/^\//, ''); } catch { return u; }
+      };
+      $$('img[src]', div).forEach((img) => {
+        const s = img.getAttribute('src');
+        if (!isAbs(s) && !s.startsWith('data:')) img.src = `https://raw.githubusercontent.com/${p.owner}/${p.repo}/${branch}/${resolve(s)}`;
+        img.loading = 'lazy';
+      });
+      $$('a[href]', div).forEach((a) => {
+        const h = a.getAttribute('href');
+        if (h.startsWith('#')) return;
+        if (!isAbs(h)) a.href = `https://github.com/${p.owner}/${p.repo}/blob/${branch}/${resolve(h)}`;
+      });
+    }
+    $$('a[href]', div).forEach((a) => {
+      if (a.getAttribute('href').startsWith('#')) { a.removeAttribute('href'); return; }
+      a.target = '_blank';
+      a.rel = 'noopener noreferrer';
+    });
+    return div.innerHTML;
+  }
+
+  async function doDelete(p) {
+    const pw = state.adminToken ? '' : await askPassword('프로젝트 삭제', `"${p.title || p.repo}" 을(를) 삭제하려면 등록할 때 정한 비밀번호를 입력하세요.`);
+    if (pw === null) return openDetail(p.id, false);
+    if (state.adminToken && !confirm(`관리자 권한으로 "${p.title || p.repo}" 을(를) 삭제할까요?`)) return;
+    try {
+      await api(`/api/projects/${p.id}`, { method: 'DELETE', body: { password: pw }, admin: true });
+      closeModal();
+      toast('삭제되었습니다.');
+      await loadProjects();
+      render();
+    } catch (e) {
+      if (e instanceof ServerDownError) return;
+      toast(e.message, true);
+      openDetail(p.id, false);
+    }
+  }
+
+  async function doRefresh(p) {
+    const pw = state.adminToken ? '' : await askPassword('README 다시 가져오기', 'GitHub에서 최신 README와 정보를 다시 가져오고 AI 분석을 새로 합니다. 등록 비밀번호를 입력하세요.');
+    if (pw === null) return openDetail(p.id, false);
+    openModal(`<div class="pad empty"><span class="spinner"></span> GitHub에서 가져오는 중…</div>`);
+    try {
+      const d = await api(`/api/projects/${p.id}/refresh`, { method: 'POST', body: { password: pw }, admin: true });
+      toast('최신 정보로 갱신했습니다.');
+      await loadProjects();
+      drawRows();
+      drawDetail(d.project, 'readme', 0);
+    } catch (e) {
+      if (e instanceof ServerDownError) return;
+      toast(e.message, true);
+      openDetail(p.id, false);
+    }
+  }
+
+  let editing = null; // { project, password }
+  async function startEdit(p) {
+    let pw = '';
+    if (!state.adminToken) {
+      pw = await askPassword('프로젝트 수정', '등록할 때 정한 비밀번호를 입력하세요.');
+      if (pw === null) return openDetail(p.id, false);
+      try {
+        await api(`/api/projects/${p.id}/verify`, { method: 'POST', body: { password: pw } });
+      } catch (e) {
+        if (e instanceof ServerDownError) return;
+        toast(e.message, true);
+        return openDetail(p.id, false);
+      }
+    }
+    editing = { project: p, password: pw };
+    closeModal();
+    location.hash = '#/register';
+  }
+
+  // ───────── 등록 / 수정 폼 ─────────
+  function renderRegister(app) {
+    const ed = editing;
+    const p = ed ? ed.project : null;
+    const thisYear = new Date().getFullYear();
+    const years = [];
+    for (let y = thisYear + 1; y >= thisYear - 4; y--) years.push(y);
+    if (p && !years.includes(p.cohortYear)) years.push(p.cohortYear);
+    const selYear = p ? p.cohortYear : thisYear;
+    const selTerm = p ? p.cohortTerm : (new Date().getMonth() < 6 ? 1 : 2);
+
+    app.innerHTML = `
+      <h1 class="page-title">${p ? '프로젝트 수정' : '프로젝트 등록'}</h1>
+      <p class="page-sub">${p ? '내용을 고친 뒤 저장하세요. 주소를 바꾸면 README를 다시 가져오고 AI 분석을 새로 합니다.' : '회원가입 없이 등록할 수 있습니다. 공개(Public) 깃허브 저장소나 깃허브 페이지 주소를 올려 주세요.'}</p>
+      <form class="card form-card" id="regForm" novalidate>
+        <div class="form-grid">
+          <div>
+            <span class="field-label"><span class="num">1</span>기수</span>
+            <div class="inline">
+              <select class="input" name="cohortYear" style="width:auto" aria-label="년도">
+                ${years.map((y) => `<option value="${y}" ${y === selYear ? 'selected' : ''}>${y}년 (${String(y).slice(-2)}년)</option>`).join('')}
+              </select>
+              <div class="seg" role="radiogroup" aria-label="기수">
+                <label><input type="radio" name="cohortTerm" value="1" ${selTerm === 1 ? 'checked' : ''}/>1기</label>
+                <label><input type="radio" name="cohortTerm" value="2" ${selTerm === 2 ? 'checked' : ''}/>2기</label>
+              </div>
+            </div>
+            <div class="field-help">1년에 2개 기수(1기·2기)가 운영됩니다. 예) 26년 1기</div>
+          </div>
+          <div>
+            <label class="field-label" for="fName"><span class="num">2</span>등록명 (이름 또는 별명)</label>
+            <input class="input" id="fName" name="name" maxlength="30" required value="${esc(p?.name || '')}" placeholder="예) 홍길동, 코딩왕" />
+          </div>
+          <div>
+            <label class="field-label" for="fUrl"><span class="num">3</span>깃허브 주소 또는 깃허브 페이지 주소</label>
+            <input class="input" id="fUrl" name="url" maxlength="300" required inputmode="url" value="${esc(p?.url || '')}" placeholder="https://github.com/아이디/저장소  또는  https://아이디.github.io/저장소" />
+            <div class="field-help">공개 저장소여야 README를 가져올 수 있습니다. 깃허브 페이지 주소를 넣으면 저장소도 자동으로 찾아 연결합니다.</div>
+          </div>
+          <div>
+            <label class="field-label" for="fField"><span class="num">4</span>분야</label>
+            <input class="input" id="fField" name="field" list="fieldList" maxlength="30" required value="${esc(p?.field || '')}" placeholder="목록에서 고르거나 직접 입력" />
+            <datalist id="fieldList">${[...new Set([...FIELDS, ...fieldsOf(state.projects)])].map((x) => `<option value="${esc(x)}"></option>`).join('')}</datalist>
+          </div>
+          <div>
+            <label class="field-label" for="fSummary"><span class="num">5</span>요약</label>
+            <textarea class="input" id="fSummary" name="summary" maxlength="500" required placeholder="어떤 프로젝트인지 2~3문장으로 소개해 주세요.">${esc(p?.summary || '')}</textarea>
+            <div class="field-help"><span id="sumCount">0</span>/500</div>
+          </div>
+          <div>
+            <span class="field-label"><span class="num">6</span>${p ? '새 비밀번호 (바꿀 때만 입력)' : '비밀번호 (나중에 수정·삭제할 때 사용)'}</span>
+            <div class="two">
+              <input class="input" type="password" name="password" autocomplete="new-password" maxlength="64" placeholder="${p ? '변경하지 않으려면 비워 두세요' : '4자 이상'}" aria-label="비밀번호" />
+              <input class="input" type="password" name="password2" autocomplete="new-password" maxlength="64" placeholder="비밀번호 확인" aria-label="비밀번호 확인" />
+            </div>
+            <div class="field-help">비밀번호는 암호화되어 저장되며, 잊어버리면 관리자에게 수정·삭제를 요청하세요.</div>
+          </div>
+          <div id="formMsg"></div>
+          <div class="form-actions">
+            <a class="btn" href="#/" id="cancelBtn">취소</a>
+            <button class="btn primary" id="saveBtn" type="submit">${p ? '수정 저장' : '저장'}</button>
+          </div>
+        </div>
+      </form>`;
+
+    const form = $('#regForm');
+    const sum = $('#fSummary');
+    const upd = () => ($('#sumCount').textContent = sum.value.length);
+    sum.addEventListener('input', upd);
+    upd();
+    $('#cancelBtn').onclick = () => { editing = null; };
+
+    form.onsubmit = async (e) => {
+      e.preventDefault();
+      const fd = new FormData(form);
+      const v = Object.fromEntries(fd.entries());
+      const msg = (t, cls = 'error') => ($('#formMsg').innerHTML = t ? `<div class="alert ${cls}">${t}</div>` : '');
+      if (!v.name.trim()) return msg('등록명을 입력하세요.');
+      if (!v.url.trim()) return msg('깃허브 주소를 입력하세요.');
+      if (!/(^|\/\/)(www\.)?github\.com\/[^/]+\/[^/]+|[a-z0-9-]+\.github\.io/i.test(v.url)) return msg('github.com/아이디/저장소 또는 아이디.github.io 형식의 주소를 입력하세요.');
+      if (!v.field.trim()) return msg('분야를 입력하세요.');
+      if (!v.summary.trim()) return msg('요약을 입력하세요.');
+      if (!p || v.password) {
+        if ((v.password || '').length < 4) return msg('비밀번호는 4자 이상 입력하세요.');
+        if (v.password !== v.password2) return msg('비밀번호 확인이 일치하지 않습니다.');
+      }
+      const payload = {
+        cohortYear: Number(v.cohortYear), cohortTerm: Number(v.cohortTerm),
+        name: v.name.trim(), url: v.url.trim(), field: v.field.trim(), summary: v.summary.trim(),
+      };
+      const btn = $('#saveBtn');
+      btn.disabled = true;
+      msg('<span class="spinner"></span> GitHub에서 정보를 확인하는 중…', 'info');
+      try {
+        let d;
+        if (p) {
+          d = await api(`/api/projects/${p.id}`, {
+            method: 'PUT', admin: true,
+            body: { ...payload, currentPassword: ed.password, newPassword: v.password || '' },
+          });
+        } else {
+          d = await api('/api/projects', { method: 'POST', body: { ...payload, password: v.password } });
+        }
+        editing = null;
+        toast(p ? '수정되었습니다.' : '등록되었습니다! AI 분석이 곧 진행됩니다.');
+        await loadProjects();
+        location.hash = `#/p/${d.project.id}`;
+      } catch (err) {
+        btn.disabled = false;
+        if (err instanceof ServerDownError) return;
+        msg(esc(err.message));
+      }
+    };
+  }
+
+  // ───────── 관리자 ─────────
+  async function renderAdmin(app) {
+    if (!state.adminToken) {
+      app.innerHTML = `
+        <h1 class="page-title">관리자</h1>
+        <p class="page-sub">관리자 비밀번호를 입력하세요. (처음 기본값: 1234)</p>
+        <form class="card form-card" id="loginForm" style="max-width:420px">
+          <label class="field-label" for="adminPw">관리자 비밀번호</label>
+          <input class="input" id="adminPw" type="password" autocomplete="current-password" required />
+          <div id="loginMsg" style="margin-top:10px"></div>
+          <div class="form-actions"><button class="btn primary">로그인</button></div>
+        </form>`;
+      $('#adminPw').focus();
+      $('#loginForm').onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          const d = await api('/api/admin/login', { method: 'POST', body: { password: $('#adminPw').value } });
+          state.adminToken = d.token;
+          ssSet('proman.admin', d.token);
+          if (d.isDefaultPassword) toast('기본 비밀번호(1234)를 사용 중입니다. 변경을 권장합니다.');
+          renderAdmin(app);
+        } catch (err) {
+          if (err instanceof ServerDownError) return;
+          $('#loginMsg').innerHTML = `<div class="alert error">${esc(err.message)}</div>`;
+        }
+      };
+      return;
+    }
+
+    app.innerHTML = `<div class="empty"><span class="spinner"></span> 관리자 정보 불러오는 중…</div>`;
+    let s;
+    try {
+      s = await api('/api/admin/status', { admin: true });
+    } catch (e) {
+      if (e instanceof ServerDownError) return;
+      if (e.status === 401) return renderAdmin(app);
+      app.innerHTML = `<div class="alert error">${esc(e.message)}</div>`;
+      return;
+    }
+    if (route().path !== 'admin') return;
+    state.adminStatus = s;
+    const c = s.claude;
+    const counts = s.counts || {};
+    const total = Object.values(counts).reduce((a, b) => a + b, 0);
+    const byId = new Map(state.projects.map((p) => [p.id, p]));
+    const cur = s.currentId ? byId.get(s.currentId) : null;
+
+    app.innerHTML = `
+      <div class="hero">
+        <div><h1 class="page-title">관리자</h1><p class="page-sub" style="margin:0">Claude CLI 연결 · 자동 분석 · 프로젝트 관리</p></div>
+        <div class="inline"><button class="btn" id="admReload">새로고침</button><button class="btn" id="admLogout">로그아웃</button></div>
+      </div>
+      ${s.isDefaultPassword ? `<div class="alert warn" style="margin-bottom:14px">관리자 비밀번호가 기본값(1234)입니다. 아래에서 변경하세요.</div>` : ''}
+      <div class="admin-grid">
+        <section class="card panel">
+          <h3>Claude CLI 연결 ${c.available ? '<span class="badge ok">연결됨</span>' : '<span class="badge danger">연결 안 됨</span>'}</h3>
+          <dl class="kv">
+            <dt>버전</dt><dd>${esc(c.version || '-')}</dd>
+            <dt>명령어</dt><dd><code>${esc(s.settings.claudeCommand)}</code></dd>
+            <dt>모델</dt><dd>${esc(s.settings.claudeModel || '기본값 (CLI 설정)')}</dd>
+            <dt>마지막 확인</dt><dd>${c.checkedAt ? new Date(c.checkedAt).toLocaleString('ko-KR') : '-'}</dd>
+            ${c.error ? `<dt>오류</dt><dd class="small" style="color:var(--danger)">${esc(c.error)}</dd>` : ''}
+          </dl>
+          <p class="small muted">서버를 실행하면 이 컴퓨터의 <code>claude</code> CLI를 자동으로 찾아 연결합니다. 학생이 프로젝트를 등록하면 순서대로 분석해 요약을 표시합니다. CLI가 없거나 로그인되지 않았다면 터미널에서 <code>claude</code>를 한 번 실행해 로그인하세요.</p>
+          <div class="inline">
+            <button class="btn sm" id="admCheck">연결 다시 확인</button>
+            <button class="btn sm" id="admTest">응답 테스트</button>
+          </div>
+          <div id="testOut"></div>
+        </section>
+
+        <section class="card panel">
+          <h3>자동 분석</h3>
+          <label class="switch"><input type="checkbox" id="admAuto" ${s.settings.autoAnalyze ? 'checked' : ''}/> 등록 시 자동으로 Claude 분석</label>
+          <dl class="kv" style="margin-top:14px">
+            <dt>전체</dt><dd>${total}개</dd>
+            <dt>분석 완료</dt><dd>${counts.done || 0}개</dd>
+            <dt>대기 / 진행</dt><dd>${(counts.pending || 0)} / ${(counts.running || 0)} ${cur ? `<span class="small muted">— 지금: ${esc(cur.title || cur.repo)}</span>` : ''}</dd>
+            <dt>실패</dt><dd>${counts.failed || 0}개</dd>
+            <dt>분석 안 함</dt><dd>${counts.none || 0}개</dd>
+          </dl>
+          <div class="inline" style="margin-top:12px">
+            <button class="btn sm primary" id="admMissing">미분석·실패 항목 분석</button>
+            <button class="btn sm" id="admAll">전체 다시 분석</button>
+          </div>
+          <div style="margin-top:16px">
+            <label class="field-label" for="admModel">모델 (선택)</label>
+            <div class="inline">
+              <input class="input" id="admModel" style="flex:1;min-width:140px" placeholder="비우면 CLI 기본값 (예: sonnet, opus, haiku)" value="${esc(s.settings.claudeModel)}" />
+            </div>
+            <label class="field-label" for="admCmd" style="margin-top:10px">CLI 명령어 / 경로</label>
+            <div class="inline">
+              <input class="input" id="admCmd" style="flex:1;min-width:140px" value="${esc(s.settings.claudeCommand)}" />
+              <button class="btn sm" id="admSaveCfg">저장</button>
+            </div>
+          </div>
+        </section>
+
+        <section class="card panel">
+          <h3>관리자 비밀번호 변경</h3>
+          <form id="pwChange" class="form-grid" style="gap:10px">
+            <input class="input" type="password" name="cur" placeholder="현재 비밀번호" autocomplete="current-password" required />
+            <div class="two">
+              <input class="input" type="password" name="n1" placeholder="새 비밀번호 (4자 이상)" autocomplete="new-password" required />
+              <input class="input" type="password" name="n2" placeholder="새 비밀번호 확인" autocomplete="new-password" required />
+            </div>
+            <div class="form-actions" style="margin:0"><button class="btn primary sm">변경</button></div>
+          </form>
+        </section>
+
+        <section class="card panel">
+          <h3>서버 정보</h3>
+          <dl class="kv">
+            <dt>포트</dt><dd>${s.server.port}</dd>
+            <dt>접속 주소</dt><dd>${[`http://localhost:${s.server.port}`, ...s.server.addresses.map((a) => `http://${a}:${s.server.port}`)].map((u) => `<code>${esc(u)}</code>`).join('<br>')}</dd>
+            <dt>GitHub 토큰</dt><dd>${s.githubToken ? '<span class="badge ok">사용 중</span>' : '<span class="badge">없음</span> <span class="small muted">(시간당 60회 제한)</span>'}</dd>
+          </dl>
+          <p class="small muted">같은 네트워크의 학생은 위 주소로 접속합니다. GitHub Pages 화면에서 쓰려면 https 터널 주소를 <b>서버 주소 설정</b>에 입력하세요.</p>
+        </section>
+      </div>
+
+      <section class="card panel" style="margin-top:14px">
+        <h3>등록된 프로젝트 <span class="small muted">관리자는 비밀번호 없이 수정·삭제할 수 있습니다</span></h3>
+        <div class="table-wrap"><table class="admin-table">
+          <thead><tr><th>기수</th><th>등록명</th><th>프로젝트</th><th>분야</th><th>AI 분석</th><th></th></tr></thead>
+          <tbody>
+            ${state.projects.length ? [...state.projects].sort((a, b) => b.id - a.id).map((p) => {
+              const st = STATUS[p.analysisStatus] || STATUS.none;
+              return `<tr>
+                <td>${cohortLabel(p.cohortYear, p.cohortTerm)}</td>
+                <td>${esc(p.name)}</td>
+                <td><a href="#/p/${p.id}">${esc(p.title || p.repo)}</a></td>
+                <td>${esc(p.field)}</td>
+                <td><span class="badge ${st.c}">${st.t}</span></td>
+                <td><div class="btns">
+                  <button class="btn sm" data-act="analyze" data-id="${p.id}">분석</button>
+                  <button class="btn sm" data-act="edit" data-id="${p.id}">수정</button>
+                  <button class="btn sm danger" data-act="del" data-id="${p.id}">삭제</button>
+                </div></td></tr>`;
+            }).join('') : `<tr><td colspan="6" class="muted">등록된 프로젝트가 없습니다.</td></tr>`}
+          </tbody>
+        </table></div>
+      </section>`;
+
+    const reload = async () => { await loadProjects(); renderAdmin(app); };
+    $('#admReload').onclick = reload;
+    $('#admLogout').onclick = async () => {
+      try { await api('/api/admin/logout', { method: 'POST', admin: true }); } catch {}
+      state.adminToken = null;
+      ssSet('proman.admin', null);
+      renderAdmin(app);
+    };
+    $('#admCheck').onclick = async (e) => {
+      e.target.disabled = true;
+      try { await api('/api/admin/claude/check', { method: 'POST', admin: true }); } catch (err) { toast(err.message, true); }
+      reload();
+    };
+    $('#admTest').onclick = async (e) => {
+      e.target.disabled = true;
+      $('#testOut').innerHTML = `<div class="log"><span class="spinner"></span> Claude에게 질문 보내는 중… (최대 2분)</div>`;
+      try {
+        const r = await api('/api/admin/claude/test', { method: 'POST', admin: true });
+        $('#testOut').innerHTML = r.ok
+          ? `<div class="log">✅ 응답 (${(r.ms / 1000).toFixed(1)}초): ${esc(r.output)}</div>`
+          : `<div class="log" style="color:var(--danger)">❌ ${esc(r.error)}</div>`;
+      } catch (err) {
+        $('#testOut').innerHTML = `<div class="log" style="color:var(--danger)">${esc(err.message)}</div>`;
+      }
+      e.target.disabled = false;
+    };
+    $('#admAuto').onchange = async (e) => {
+      try {
+        await api('/api/admin/settings', { method: 'PUT', admin: true, body: { autoAnalyze: e.target.checked } });
+        toast(e.target.checked ? '자동 분석을 켰습니다.' : '자동 분석을 껐습니다.');
+      } catch (err) { toast(err.message, true); }
+    };
+    $('#admSaveCfg').onclick = async () => {
+      try {
+        await api('/api/admin/settings', { method: 'PUT', admin: true, body: { claudeModel: $('#admModel').value, claudeCommand: $('#admCmd').value } });
+        toast('저장했습니다.');
+        reload();
+      } catch (err) { toast(err.message, true); }
+    };
+    const queue = (mode) => async () => {
+      if (mode === 'all' && !confirm('모든 프로젝트를 다시 분석할까요? 시간이 걸릴 수 있습니다.')) return;
+      try {
+        const r = await api('/api/admin/analyze-all', { method: 'POST', admin: true, body: { mode } });
+        toast(`${r.queued}개를 분석 대기열에 넣었습니다.`);
+        reload();
+      } catch (err) { toast(err.message, true); }
+    };
+    $('#admMissing').onclick = queue('missing');
+    $('#admAll').onclick = queue('all');
+    $('#pwChange').onsubmit = async (e) => {
+      e.preventDefault();
+      const f = Object.fromEntries(new FormData(e.target).entries());
+      if (f.n1.length < 4) return toast('새 비밀번호는 4자 이상이어야 합니다.', true);
+      if (f.n1 !== f.n2) return toast('새 비밀번호 확인이 일치하지 않습니다.', true);
+      try {
+        const r = await api('/api/admin/password', { method: 'POST', admin: true, body: { currentPassword: f.cur, newPassword: f.n1 } });
+        state.adminToken = r.token;
+        ssSet('proman.admin', r.token);
+        toast('관리자 비밀번호를 변경했습니다.');
+        reload();
+      } catch (err) { toast(err.message, true); }
+    };
+    $$('[data-act]').forEach((b) => (b.onclick = async () => {
+      const id = Number(b.dataset.id);
+      const p = state.projects.find((x) => x.id === id);
+      if (b.dataset.act === 'analyze') {
+        try { await api(`/api/admin/projects/${id}/analyze`, { method: 'POST', admin: true }); toast('분석 대기열에 넣었습니다.'); reload(); }
+        catch (err) { toast(err.message, true); }
+      } else if (b.dataset.act === 'edit') {
+        editing = { project: p, password: '' };
+        location.hash = '#/register';
+      } else if (b.dataset.act === 'del') {
+        if (!confirm(`"${p.title || p.repo}" (${p.name}) 을(를) 삭제할까요? 되돌릴 수 없습니다.`)) return;
+        try { await api(`/api/projects/${id}`, { method: 'DELETE', admin: true, body: {} }); toast('삭제했습니다.'); reload(); }
+        catch (err) { toast(err.message, true); }
+      }
+    }));
+
+    // 분석 진행 중이면 자동 갱신
+    if ((counts.pending || 0) + (counts.running || 0) > 0) {
+      clearTimeout(state.adminTimer);
+      state.adminTimer = setTimeout(() => { if (route().path === 'admin' && $('#modal').hidden) reload(); }, 8000);
+    }
+  }
+
+  // ───────── 시작 ─────────
+  $('#serverPill').onclick = openServerConfig;
+  window.addEventListener('hashchange', () => {
+    const r = route();
+    if (r.path !== 'register') editing = null;
+    if (r.path === 'p' && r.id && state.server !== 'down' && $('#app .rows, #app #listArea')) {
+      openDetail(Number(r.id), false);
+      return;
+    }
+    if (r.path !== 'p') closeModal();
+    render();
+  });
+
+  async function boot() {
+    render();
+    await checkHealth();
+    if (state.server === 'ok') await loadProjects();
+    render();
+  }
+
+  // 주기적 상태 확인: 서버가 꺼지면 안내, 다시 켜지면 자동 복구
+  setInterval(async () => {
+    if (document.hidden) return;
+    await checkHealth();
+    if (state.server === 'ok' && route().path === 'list' && $('#modal').hidden) {
+      const before = JSON.stringify(state.projects);
+      await loadProjects();
+      if (JSON.stringify(state.projects) !== before) renderList($('#app'));
+    }
+  }, 10000);
+
+  boot();
+})();

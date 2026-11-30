@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI응용SW과 프로젝트 갤러리</title>
+  <meta name="description" content="분당융합기술교육원 AI응용소프트웨어과 기수별 프로젝트 등록·검색 갤러리" />
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" />
+  <link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css" />
+  <link rel="stylesheet" href="style.css" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%232f5bea'/><path d='M9 22V10h6.5a4 4 0 0 1 0 8H12' stroke='white' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="wrap topbar-inner">
+      <a class="brand" href="#/">
+        <span class="brand-mark" aria-hidden="true">P</span>
+        <span class="brand-text">
+          <strong>AI응용SW과 프로젝트 갤러리</strong>
+          <small>분당융합기술교육원</small>
+        </span>
+      </a>
+      <nav class="nav">
+        <a href="#/" data-nav="list">프로젝트</a>
+        <a href="#/register" data-nav="register" class="nav-cta">+ 등록</a>
+        <a href="#/admin" data-nav="admin">관리자</a>
+        <button type="button" class="server-pill" id="serverPill" title="서버 연결 상태 / 서버 주소 설정">
+          <span class="dot"></span><span class="label">확인 중</span>
+        </button>
+      </nav>
+    </div>
+  </header>
+
+  <main class="wrap" id="app" aria-live="polite"></main>
+
+  <footer class="wrap footer">
+    분당융합기술교육원 AI응용소프트웨어과 · 학생 프로젝트 공유 공간
+  </footer>
+
+  <div class="modal" id="modal" hidden>
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-panel" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div id="modalBody"></div>
+    </div>
+  </div>
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/dompurify@3.1.6/dist/purify.min.js"></script>
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
