@@ -10,6 +10,15 @@
   const ssGet = (k) => { try { return sessionStorage.getItem(k); } catch { return null; } };
   const ssSet = (k, v) => { try { v == null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch {} };
 
+  // 좋아요용 브라우저 ID (회원가입 없이 한 브라우저에서 프로젝트당 한 번)
+  let voterId = lsGet('proman.voter');
+  if (!/^[a-f0-9]{32}$/.test(voterId || '')) {
+    const a = new Uint8Array(16);
+    crypto.getRandomValues(a);
+    voterId = [...a].map((b) => b.toString(16).padStart(2, '0')).join('');
+    lsSet('proman.voter', voterId);
+  }
+
   const qsServer = new URLSearchParams(location.search).get('server');
   if (qsServer) lsSet(LS_SERVER, qsServer);
   const servedByServer = !location.hostname.endsWith('github.io') && location.protocol !== 'file:';
@@ -45,6 +54,7 @@
     cohorts: [], // 관리자가 만든 기수 목록 [{year, term, count}]
     loaded: false,
     filter: { q: '', cohort: '', field: '', sort: 'new' },
+    statsBy: null, // 등록자 랭킹 기준: likes(좋아요 순) | count(자료 올린 순), null이면 자동
     adminToken: ssGet('proman.admin'),
     adminStatus: null,
     detailTimer: null,
@@ -67,7 +77,7 @@
   class ServerDownError extends Error {}
 
   async function api(path, { method = 'GET', body, admin = false } = {}) {
-    const headers = {};
+    const headers = { 'X-Voter': voterId };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (admin && state.adminToken) headers.Authorization = `Bearer ${state.adminToken}`;
     let res;
@@ -253,6 +263,7 @@
     const byCohort = (a, b) => b.cohortYear - a.cohortYear || b.cohortTerm - a.cohortTerm;
     const sorters = {
       new: (a, b) => b.id - a.id,
+      likes: (a, b) => (b.likes || 0) - (a.likes || 0) || b.id - a.id,
       old: (a, b) => a.id - b.id,
       name: (a, b) => byName(a, b) || b.id - a.id,
       nameDesc: (a, b) => -byName(a, b) || b.id - a.id,
@@ -293,7 +304,7 @@
         </select>
         <select class="input" id="fSort" aria-label="정렬">
           ${[
-            ['new', '최근 등록순'], ['old', '오래된 등록순'], ['name', '이름순 (가나다)'], ['nameDesc', '이름 역순'],
+            ['new', '최근 등록순'], ['likes', '추천순 (좋아요 많은 순)'], ['old', '오래된 등록순'], ['name', '이름순 (가나다)'], ['nameDesc', '이름 역순'],
             ['field', '분야순'], ['cohort', '기수순'],
           ].map(([v, t]) => `<option value="${v}" ${f.sort === v ? 'selected' : ''}>${t}</option>`).join('')}
         </select>
@@ -302,7 +313,10 @@
         <button class="chip ${!f.cohort ? 'active' : ''}" data-cohort="">전체</button>
         ${cohorts.map((c) => `<button class="chip ${f.cohort === `${c.y}-${c.t}` ? 'active' : ''}" data-cohort="${c.y}-${c.t}">${cohortLabel(c.y, c.t)}</button>`).join('')}
       </div>` : ''}
-      <div id="listArea"></div>`;
+      <div class="list-layout">
+        <div id="listArea"></div>
+        <aside id="statsArea" aria-label="등록자별 통계"></aside>
+      </div>`;
 
     $('#q').addEventListener('input', debounce((e) => { state.filter.q = e.target.value; drawRows(); }, 150));
     $('#fCohort').onchange = (e) => { state.filter.cohort = e.target.value; renderList(app); };
@@ -312,28 +326,126 @@
     drawRows();
   }
 
-  function rowHtml(p) {
+  const likeBtn = (p, cls = 'sm') =>
+    `<button class="btn ${cls} like-btn ${p.liked ? 'on' : ''}" data-stop data-like="${p.id}" aria-pressed="${!!p.liked}" title="${p.liked ? '좋아요 취소' : '좋아요 (추천)'}">` +
+    `<span class="heart">${p.liked ? '♥' : '♡'}</span> <span class="like-n">${p.likes || 0}</span></button>`;
+
+  // 좋아요가 가장 많은 상위 3개(1개 이상)에 '추천' 표시
+  function topLiked() {
+    return new Set([...state.projects].filter((p) => p.likes > 0)
+      .sort((a, b) => b.likes - a.likes || b.id - a.id).slice(0, 3).map((p) => p.id));
+  }
+
+  async function toggleLike(id) {
+    const p = state.projects.find((x) => x.id === id);
+    const want = !(p ? p.liked : $(`[data-like="${id}"]`)?.getAttribute('aria-pressed') === 'true');
+    try {
+      const d = await api(`/api/projects/${id}/like`, { method: 'POST', body: { voter: voterId, like: want } });
+      if (p) { p.likes = d.likes; p.liked = d.liked; }
+      $$(`[data-like="${id}"]`).forEach((b) => {
+        b.classList.toggle('on', d.liked);
+        b.setAttribute('aria-pressed', String(d.liked));
+        b.title = d.liked ? '좋아요 취소' : '좋아요 (추천)';
+        $('.heart', b).textContent = d.liked ? '♥' : '♡';
+        $('.like-n', b).textContent = d.likes;
+      });
+      if (state.filter.sort === 'likes' && $('#listArea')) drawRows();
+      else drawStats();
+    } catch (e) {
+      if (!(e instanceof ServerDownError)) toast(e.message, true);
+    }
+  }
+  document.addEventListener('click', (e) => {
+    const b = e.target.closest('[data-like]');
+    if (!b) return;
+    e.preventDefault();
+    e.stopPropagation();
+    toggleLike(Number(b.dataset.like));
+  });
+
+  function rowHtml(p, top) {
     const st = STATUS[p.analysisStatus] || STATUS.none;
     return `
       <article class="card row" tabindex="0" data-id="${p.id}" aria-label="${esc(p.title || p.repo)} 상세 보기">
         <div class="row-cohort">
+          ${top && top.has(p.id) ? '<span class="badge pick">👍 추천</span>' : ''}
           <span class="badge cohort">${cohortLabel(p.cohortYear, p.cohortTerm)}</span>
           <span class="badge field">${esc(p.field)}</span>
+          ${p.language ? `<span class="badge">${esc(p.language)}</span>` : ''}
         </div>
         <div class="row-main">
-          <div class="row-title"><strong>${esc(p.title || p.repo || '프로젝트')}</strong><span class="by">· ${esc(p.name)}</span>
-            ${p.language ? `<span class="badge">${esc(p.language)}</span>` : ''}</div>
+          <div class="row-title"><strong>${esc(p.title || p.repo || '프로젝트')}</strong><span class="by">· ${esc(p.name)}</span></div>
           <div class="row-desc">${esc(p.summary)}</div>
           ${p.aiOneliner ? `<div class="row-ai"><span class="ai-tag">AI</span><span>${esc(p.aiOneliner)}</span></div>` : ''}
         </div>
         <div class="row-side">
           <div class="row-links">
+            ${likeBtn(p)}
             ${p.repoUrl ? `<a class="btn sm" href="${esc(p.repoUrl)}" target="_blank" rel="noopener noreferrer" data-stop>GitHub</a>` : ''}
             ${p.pagesUrl ? `<a class="btn sm" href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer" data-stop>웹페이지</a>` : ''}
           </div>
           <div class="row-meta">${p.analysisStatus === 'done' ? '' : `<span class="badge ${st.c}">${st.t}</span> `}${fmtDate(p.createdAt)}</div>
         </div>
       </article>`;
+  }
+
+  // 오른쪽: 등록자(등록명) 상위 랭킹 막대 그래프 - 기수·분야 필터 기준 (검색어는 무시)
+  function statsList() {
+    const { cohort, field } = state.filter;
+    return state.projects.filter((p) => (!cohort || `${p.cohortYear}-${p.cohortTerm}` === cohort) && (!field || p.field === field));
+  }
+  function drawStats() {
+    const el = $('#statsArea');
+    if (!el) return;
+    const list = statsList();
+    const by = state.statsBy || (list.some((p) => p.likes > 0) ? 'likes' : 'count');
+    const m = new Map();
+    list.forEach((p) => {
+      const k = String(p.name || '').trim() || '(이름 없음)';
+      const o = m.get(k) || { name: k, count: 0, likes: 0 };
+      o.count += 1;
+      o.likes += p.likes || 0;
+      m.set(k, o);
+    });
+    const all = [...m.values()]
+      .filter((o) => o[by] > 0)
+      .sort((a, b) => b[by] - a[by] || b.count - a.count || a.name.localeCompare(b.name, 'ko'));
+    const TOP = 5;
+    const shown = all.slice(0, TOP);
+    const max = Math.max(1, ...shown.map((o) => o[by]));
+    const q = state.filter.q.trim();
+    const unit = by === 'count' ? '개' : '';
+    const scope = [state.filter.cohort && cohortLabel(...state.filter.cohort.split('-')), state.filter.field].filter(Boolean).join(' · ');
+    el.innerHTML = `
+      <div class="card stats-card">
+        <div class="stats-head">
+          <h3>등록자 랭킹 TOP ${TOP}</h3>
+          <div class="seg" role="group" aria-label="랭킹 기준">
+            <button class="${by === 'likes' ? 'on' : ''}" data-by="likes" aria-pressed="${by === 'likes'}">좋아요 순</button>
+            <button class="${by === 'count' ? 'on' : ''}" data-by="count" aria-pressed="${by === 'count'}">자료 올린 순</button>
+          </div>
+        </div>
+        <p class="stats-sub">${scope ? esc(scope) : '전체 기수'} · ${by === 'likes' ? '받은 좋아요 합계' : '등록한 프로젝트 수'}</p>
+        ${shown.length ? `<ol class="bars">
+          ${shown.map((o, i) => `<li><button class="bar-row ${q === o.name ? 'active' : ''}" data-name="${esc(o.name)}"
+              title="${esc(o.name)}: 프로젝트 ${o.count}개 · 좋아요 ${o.likes}개 (누르면 이 사람의 프로젝트만 보기)">
+            <span class="bar-rank r${i + 1}">${i + 1}</span>
+            <span class="bar-name">${esc(o.name)}</span>
+            <span class="bar-track"><span class="bar-fill" style="width:${Math.max(2, (o[by] / max) * 100)}%"></span></span>
+            <span class="bar-val">${o[by]}${unit}</span>
+          </button></li>`).join('')}
+        </ol>
+        <p class="stats-hint">막대를 누르면 그 사람의 프로젝트만 보여 줍니다.${q ? ' 다시 누르면 해제됩니다.' : ''}</p>`
+        : `<p class="stats-empty">${by === 'likes' ? '아직 좋아요를 받은 프로젝트가 없습니다.' : '표시할 프로젝트가 없습니다.'}</p>`}
+      </div>`;
+    $$('[data-by]', el).forEach((b) => (b.onclick = () => { state.statsBy = b.dataset.by; drawStats(); }));
+    $$('.bar-row', el).forEach((b) => (b.onclick = () => {
+      const name = b.dataset.name;
+      state.filter.q = state.filter.q.trim() === name ? '' : name;
+      const qi = $('#q');
+      if (qi) qi.value = state.filter.q;
+      drawRows();
+    }));
   }
 
   function drawRows() {
@@ -344,6 +456,8 @@
       return;
     }
     const list = filtered();
+    const top = topLiked();
+    drawStats();
     if (!state.projects.length) {
       area.innerHTML = `<div class="card empty">아직 등록된 프로젝트가 없습니다.<br><br><a class="btn primary" href="#/register">첫 프로젝트 등록하기</a></div>`;
       return;
@@ -352,7 +466,7 @@
       area.innerHTML = `<div class="card empty">조건에 맞는 프로젝트가 없습니다.</div>`;
       return;
     }
-    area.innerHTML = `<p class="result-info">${list.length}개 프로젝트</p><div class="rows">${list.map(rowHtml).join('')}</div>`;
+    area.innerHTML = `<p class="result-info">${list.length}개 프로젝트</p><div class="rows">${list.map((p) => rowHtml(p, top)).join('')}</div>`;
     $$('.row', area).forEach((el) => {
       const open = (e) => {
         if (e.target.closest('[data-stop]')) return;
@@ -418,10 +532,14 @@
       return;
     }
     state.bridgeOnline = d.bridgeOnline;
+    const lp = state.projects.find((x) => x.id === d.project.id);
+    if (lp) { lp.likes = d.project.likes; lp.liked = d.project.liked; }
     drawDetail(d.project, 'ai', d.queuePosition);
   }
 
   function drawDetail(p, tab, queuePos) {
+    const lp = state.projects.find((x) => x.id === p.id);
+    if (lp) { p.likes = lp.likes; p.liked = lp.liked; }
     const hasPreview = !!p.pagesUrl;
     const isSite = p.urlType === 'site';
     const tabs = [['ai', 'AI 분석 요약'], ...(isSite ? [] : [['readme', 'README']]), ...(hasPreview ? [['web', '웹페이지 미리보기']] : [])];
@@ -440,6 +558,7 @@
         <p class="detail-summary">${esc(p.summary)}</p>
         ${p.repoDesc && p.repoDesc !== p.summary ? `<p class="muted small" style="margin:4px 0 0">${isSite ? '사이트 설명' : '저장소 설명'}: ${esc(p.repoDesc)}</p>` : ''}
         <div class="detail-links">
+          ${likeBtn(p, '')}
           ${p.repoUrl ? `<a class="btn" href="${esc(p.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub 저장소 열기 ↗</a>` : ''}
           ${p.pagesUrl ? `<a class="btn primary" href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer">${isSite ? '사이트 열기' : '웹페이지 열기'} ↗</a>` : ''}
         </div>

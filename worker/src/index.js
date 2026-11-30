@@ -4,7 +4,7 @@ import { parseGithubUrl, collectRepoData, GithubError } from './github.js';
 import { buildPrompt, parseResult } from './prompt.js';
 import { hashPassword, verifyPassword, randomToken, safeEqual } from './crypto.js';
 
-const VERSION = '2.2.0';
+const VERSION = '2.3.0';
 const BRIDGE_ONLINE_MS = 45_000; // 브리지가 이 시간 안에 접속했으면 "연결됨"
 const BRIDGE_SEEN_WRITE_MS = 15_000; // 접속 시각 기록 간격 (D1 쓰기 절약)
 const LEASE_MS = 10 * 60_000; // 분석 작업 임대 시간 (브리지가 죽으면 다시 대기열로)
@@ -27,6 +27,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)`,
   `CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, expires INTEGER NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS cohorts (year INTEGER NOT NULL, term INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (year, term))`,
+  `CREATE TABLE IF NOT EXISTS likes (project_id INTEGER NOT NULL, voter TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (project_id, voter))`,
   `CREATE INDEX IF NOT EXISTS idx_projects_queue ON projects(analysis_status, queued_at)`,
 ];
 
@@ -69,7 +70,7 @@ const nowIso = () => new Date().toISOString();
 // ───────────────── 공통 ─────────────────
 const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Voter',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'Access-Control-Max-Age': '86400',
 };
@@ -146,6 +147,7 @@ function toProject(r, full = false) {
     language: r.language,
     topics,
     stars: r.stars,
+    likes: r.likes || 0,
     aiOneliner: r.ai_oneliner,
     analysisStatus: r.analysis_status,
     analyzedAt: r.analyzed_at,
@@ -164,10 +166,24 @@ function toProject(r, full = false) {
   }
   return p;
 }
+const LIKES_COL = '(SELECT COUNT(*) FROM likes l WHERE l.project_id = projects.id) AS likes';
 const LIST_COLS =
-  'id, cohort_year, cohort_term, name, url, url_type, owner, repo, pages_url, field, summary, title, repo_desc, language, topics, stars, ai_oneliner, analysis_status, analyzed_at, fetch_error, needs_fetch, created_at, updated_at';
+  LIKES_COL + ', id, cohort_year, cohort_term, name, url, url_type, owner, repo, pages_url, field, summary, title, repo_desc, language, topics, stars, ai_oneliner, analysis_status, analyzed_at, fetch_error, needs_fetch, created_at, updated_at';
 
-const getRow = (env, id) => env.DB.prepare('SELECT * FROM projects WHERE id = ?').bind(id).first();
+const getRow = (env, id) => env.DB.prepare(`SELECT *, ${LIKES_COL} FROM projects WHERE id = ?`).bind(id).first();
+
+// 좋아요: 회원가입이 없으므로 브라우저마다 만든 무작위 ID(해시해서 저장)로 한 번씩만 누를 수 있다
+async function voterKey(v) {
+  if (typeof v !== 'string' || !/^[a-f0-9]{32}$/.test(v)) return null;
+  const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode('proman-voter:' + v));
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+async function likedIds(env, req) {
+  const k = await voterKey(req.headers.get('X-Voter'));
+  if (!k) return new Set();
+  const { results } = await env.DB.prepare('SELECT project_id FROM likes WHERE voter = ?').bind(k).all();
+  return new Set(results.map((r) => r.project_id));
+}
 
 function str(v, max) {
   return typeof v === 'string' ? v.trim().slice(0, max) : '';
@@ -303,14 +319,19 @@ route('GET', '/api/health', async (req, env) => {
 
 route('GET', '/api/projects', async (req, env) => {
   const { results } = await env.DB.prepare(`SELECT ${LIST_COLS} FROM projects ORDER BY id DESC`).all();
-  return json({ projects: results.map((r) => toProject(r)), cohorts: await listCohorts(env) });
+  const mine = await likedIds(env, req);
+  return json({
+    projects: results.map((r) => ({ ...toProject(r), liked: mine.has(r.id) })),
+    cohorts: await listCohorts(env),
+  });
 });
 
 route('GET', '/api/projects/(\\d+)', async (req, env, [id]) => {
   const r = await getRow(env, Number(id));
   if (!r) return fail(404, '프로젝트를 찾을 수 없습니다.');
   const b = await bridgeState(env);
-  return json({ project: toProject(r, true), queuePosition: await queuePosition(env, r), bridgeOnline: b.online });
+  const mine = await likedIds(env, req);
+  return json({ project: { ...toProject(r, true), liked: mine.has(r.id) }, queuePosition: await queuePosition(env, r), bridgeOnline: b.online });
 });
 
 route('POST', '/api/projects', async (req, env, _, ip) => {
@@ -381,8 +402,24 @@ route('DELETE', '/api/projects/(\\d+)', async (req, env, [idStr], ip) => {
   if (!r) return fail(404, '프로젝트를 찾을 수 없습니다.');
   const b = await body(req);
   if (!(await authorizeProject(req, env, r, b.password))) return fail(403, '비밀번호가 일치하지 않습니다.');
-  await env.DB.prepare('DELETE FROM projects WHERE id = ?').bind(id).run();
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM projects WHERE id = ?').bind(id),
+    env.DB.prepare('DELETE FROM likes WHERE project_id = ?').bind(id),
+  ]);
   return json({ ok: true });
+});
+
+route('POST', '/api/projects/(\\d+)/like', async (req, env, [idStr], ip) => {
+  if (!rateLimit('like:' + ip, 60, 10 * 60_000)) return fail(429, '요청이 너무 많습니다. 잠시 후 다시 시도하세요.');
+  const id = Number(idStr);
+  const b = await body(req);
+  const k = await voterKey(b.voter);
+  if (!k) return fail(400, '잘못된 요청입니다.');
+  if (!(await env.DB.prepare('SELECT 1 FROM projects WHERE id = ?').bind(id).first())) return fail(404, '프로젝트를 찾을 수 없습니다.');
+  if (b.like === false) await env.DB.prepare('DELETE FROM likes WHERE project_id = ? AND voter = ?').bind(id, k).run();
+  else await env.DB.prepare('INSERT OR IGNORE INTO likes(project_id, voter, created_at) VALUES(?, ?, ?)').bind(id, k, nowIso()).run();
+  const n = (await env.DB.prepare('SELECT COUNT(*) AS n FROM likes WHERE project_id = ?').bind(id).first()).n;
+  return json({ likes: n, liked: b.like !== false });
 });
 
 route('POST', '/api/projects/(\\d+)/refresh', async (req, env, [idStr]) => {
