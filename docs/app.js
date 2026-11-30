@@ -389,7 +389,7 @@
       </article>`;
   }
 
-  // 오른쪽: 등록자(등록명) 상위 랭킹 막대 그래프 - 기수·분야 필터 기준 (검색어는 무시)
+  // 오른쪽: 랭킹 막대 그래프 (좋아요 순=프로젝트, 자료 올린 순=등록자) - 기수·분야 필터 기준 (검색어는 무시)
   function statsList() {
     const { cohort, field } = state.filter;
     return state.projects.filter((p) => (!cohort || `${p.cohortYear}-${p.cohortTerm}` === cohort) && (!field || p.field === field));
@@ -399,48 +399,60 @@
     if (!el) return;
     const list = statsList();
     const by = state.statsBy || (list.some((p) => p.likes > 0) ? 'likes' : 'count');
-    const m = new Map();
-    list.forEach((p) => {
-      const k = String(p.name || '').trim() || '(이름 없음)';
-      const o = m.get(k) || { name: k, count: 0, likes: 0 };
-      o.count += 1;
-      o.likes += p.likes || 0;
-      m.set(k, o);
-    });
-    const all = [...m.values()]
-      .filter((o) => o[by] > 0)
-      .sort((a, b) => b[by] - a[by] || b.count - a.count || a.name.localeCompare(b.name, 'ko'));
     const TOP = 5;
-    const shown = all.slice(0, TOP);
-    const max = Math.max(1, ...shown.map((o) => o[by]));
+    let items;
+    if (by === 'likes') {
+      // 좋아요 순: 프로젝트 기준
+      items = list.filter((p) => p.likes > 0)
+        .sort((x, y) => y.likes - x.likes || y.id - x.id)
+        .map((p) => ({ kind: 'project', key: p.id, label: p.title || p.repo || '프로젝트', sub: p.name, val: p.likes,
+          tip: `${p.title || p.repo || '프로젝트'} (${p.name}) · 좋아요 ${p.likes}개 - 누르면 상세 보기` }));
+    } else {
+      // 자료 올린 순: 등록자 기준
+      const m = new Map();
+      list.forEach((p) => {
+        const k = String(p.name || '').trim() || '(이름 없음)';
+        const o = m.get(k) || { name: k, count: 0, likes: 0 };
+        o.count += 1;
+        o.likes += p.likes || 0;
+        m.set(k, o);
+      });
+      items = [...m.values()]
+        .sort((x, y) => y.count - x.count || y.likes - x.likes || x.name.localeCompare(y.name, 'ko'))
+        .map((o) => ({ kind: 'name', key: o.name, label: o.name, sub: '', val: o.count, unit: '개',
+          tip: `${o.name}: 프로젝트 ${o.count}개 · 받은 좋아요 ${o.likes}개 - 누르면 이 사람의 프로젝트만 보기` }));
+    }
+    const shown = items.slice(0, TOP);
+    const max = Math.max(1, ...shown.map((o) => o.val));
     const q = state.filter.q.trim();
-    const unit = by === 'count' ? '개' : '';
     const scope = [state.filter.cohort && cohortLabel(...state.filter.cohort.split('-')), state.filter.field].filter(Boolean).join(' · ');
     el.innerHTML = `
       <div class="card stats-card">
         <div class="stats-head">
-          <h3>등록자 랭킹 TOP ${TOP}</h3>
+          <h3>랭킹 TOP ${TOP}</h3>
           <div class="seg" role="group" aria-label="랭킹 기준">
             <button class="${by === 'likes' ? 'on' : ''}" data-by="likes" aria-pressed="${by === 'likes'}">좋아요 순</button>
             <button class="${by === 'count' ? 'on' : ''}" data-by="count" aria-pressed="${by === 'count'}">자료 올린 순</button>
           </div>
         </div>
-        <p class="stats-sub">${scope ? esc(scope) : '전체 기수'} · ${by === 'likes' ? '받은 좋아요 합계' : '등록한 프로젝트 수'}</p>
+        <p class="stats-sub">${scope ? esc(scope) : '전체 기수'} · ${by === 'likes' ? '프로젝트별 좋아요 수' : '등록자별 프로젝트 수'}</p>
         ${shown.length ? `<ol class="bars">
-          ${shown.map((o, i) => `<li><button class="bar-row ${q === o.name ? 'active' : ''}" data-name="${esc(o.name)}"
-              title="${esc(o.name)}: 프로젝트 ${o.count}개 · 좋아요 ${o.likes}개 (누르면 이 사람의 프로젝트만 보기)">
+          ${shown.map((o, i) => `<li><button class="bar-row ${o.kind === 'name' && q === o.key ? 'active' : ''}" data-kind="${o.kind}" data-key="${esc(o.key)}" title="${esc(o.tip)}">
             <span class="bar-rank r${i + 1}">${i + 1}</span>
-            <span class="bar-name">${esc(o.name)}</span>
-            <span class="bar-track"><span class="bar-fill" style="width:${Math.max(2, (o[by] / max) * 100)}%"></span></span>
-            <span class="bar-val">${o[by]}${unit}</span>
+            <span class="bar-body">
+              <span class="bar-name">${esc(o.label)}${o.sub ? `<span class="bar-sub"> · ${esc(o.sub)}</span>` : ''}</span>
+              <span class="bar-track"><span class="bar-fill" style="width:${Math.max(2, (o.val / max) * 100)}%"></span></span>
+              <span class="bar-val">${by === 'likes' ? '♥ ' : ''}${o.val}${o.unit || ''}</span>
+            </span>
           </button></li>`).join('')}
         </ol>
-        <p class="stats-hint">막대를 누르면 그 사람의 프로젝트만 보여 줍니다.${q ? ' 다시 누르면 해제됩니다.' : ''}</p>`
+        <p class="stats-hint">${by === 'likes' ? '막대를 누르면 그 프로젝트를 엽니다.' : `막대를 누르면 그 사람의 프로젝트만 보여 줍니다.${q ? ' 다시 누르면 해제됩니다.' : ''}`}</p>`
         : `<p class="stats-empty">${by === 'likes' ? '아직 좋아요를 받은 프로젝트가 없습니다.' : '표시할 프로젝트가 없습니다.'}</p>`}
       </div>`;
     $$('[data-by]', el).forEach((b) => (b.onclick = () => { state.statsBy = b.dataset.by; drawStats(); }));
     $$('.bar-row', el).forEach((b) => (b.onclick = () => {
-      const name = b.dataset.name;
+      if (b.dataset.kind === 'project') return openDetail(Number(b.dataset.key));
+      const name = b.dataset.key;
       state.filter.q = state.filter.q.trim() === name ? '' : name;
       const qi = $('#q');
       if (qi) qi.value = state.filter.q;
