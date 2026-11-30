@@ -322,7 +322,11 @@
     $('#fCohort').onchange = (e) => { state.filter.cohort = e.target.value; renderList(app); };
     $('#fField').onchange = (e) => { state.filter.field = e.target.value; drawRows(); };
     $('#fSort').onchange = (e) => { state.filter.sort = e.target.value; drawRows(); };
-    $$('.chip[data-cohort]').forEach((b) => (b.onclick = () => { state.filter.cohort = b.dataset.cohort; renderList(app); }));
+    $$('.chip[data-cohort]').forEach((b) => (b.onclick = () => {
+      state.filter.cohort = b.dataset.cohort;
+      if (!b.dataset.cohort) { state.filter.q = ''; state.filter.field = ''; } // '전체'는 검색·분야도 해제
+      renderList(app);
+    }));
     drawRows();
   }
 
@@ -474,11 +478,27 @@
       area.innerHTML = `<div class="card empty">아직 등록된 프로젝트가 없습니다.<br><br><a class="btn primary" href="#/register">첫 프로젝트 등록하기</a></div>`;
       return;
     }
+    // 검색어(랭킹에서 등록자 선택 포함)나 필터가 걸려 있으면 '전체 보기' 버튼으로 한 번에 해제
+    const f = state.filter;
+    const q = f.q.trim();
+    const narrowed = q || f.cohort || f.field;
+    const info = `<div class="result-info">
+      <span>${q ? `<b>"${esc(q)}"</b> 검색 결과 · ` : ''}${list.length}개 프로젝트</span>
+      ${narrowed ? `<button class="btn sm" id="clearFilter">✕ 전체 보기</button>` : ''}
+    </div>`;
     if (!list.length) {
-      area.innerHTML = `<div class="card empty">조건에 맞는 프로젝트가 없습니다.</div>`;
-      return;
+      area.innerHTML = `${info}<div class="card empty">조건에 맞는 프로젝트가 없습니다.</div>`;
+    } else {
+      area.innerHTML = `${info}<div class="rows">${list.map((p) => rowHtml(p, top)).join('')}</div>`;
     }
-    area.innerHTML = `<p class="result-info">${list.length}개 프로젝트</p><div class="rows">${list.map((p) => rowHtml(p, top)).join('')}</div>`;
+    const cf = $('#clearFilter', area);
+    if (cf) cf.onclick = () => {
+      state.filter.q = '';
+      state.filter.cohort = '';
+      state.filter.field = '';
+      renderList($('#app'));
+    };
+    if (!list.length) return;
     $$('.row', area).forEach((el) => {
       const open = (e) => {
         if (e.target.closest('[data-stop]')) return;

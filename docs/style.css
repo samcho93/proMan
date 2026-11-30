@@ -184,7 +184,8 @@ textarea.input { resize: vertical; min-height: 96px; }
   padding: 4px 12px; font-size: 13px; cursor: pointer; color: var(--muted); font-weight: 600;
 }
 .chip.active { background: var(--text); color: var(--bg); border-color: var(--text); }
-.result-info { color: var(--muted); font-size: 13px; margin: 0 0 8px; }
+.result-info { color: var(--muted); font-size: 13px; margin: 0 0 8px; display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; min-height: 30px; }
+.result-info b { color: var(--text); }
 
 /* ── 프로젝트 카드 (2열) + 오른쪽 통계 ── */
 .list-layout { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: 16px; align-items: start; }
