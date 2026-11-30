@@ -4,7 +4,7 @@ import { parseGithubUrl, collectRepoData, GithubError } from './github.js';
 import { buildPrompt, parseResult } from './prompt.js';
 import { hashPassword, verifyPassword, randomToken, safeEqual } from './crypto.js';
 
-const VERSION = '2.0.0';
+const VERSION = '2.1.0';
 const BRIDGE_ONLINE_MS = 45_000; // 브리지가 이 시간 안에 접속했으면 "연결됨"
 const BRIDGE_SEEN_WRITE_MS = 15_000; // 접속 시각 기록 간격 (D1 쓰기 절약)
 const LEASE_MS = 10 * 60_000; // 분석 작업 임대 시간 (브리지가 죽으면 다시 대기열로)
@@ -26,6 +26,7 @@ const SCHEMA = [
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)`,
   `CREATE TABLE IF NOT EXISTS sessions (token TEXT PRIMARY KEY, expires INTEGER NOT NULL)`,
+  `CREATE TABLE IF NOT EXISTS cohorts (year INTEGER NOT NULL, term INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (year, term))`,
   `CREATE INDEX IF NOT EXISTS idx_projects_queue ON projects(analysis_status, queued_at)`,
 ];
 
@@ -36,6 +37,16 @@ function init(env) {
       await env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)));
       if (!(await getSetting(env, 'admin_pw'))) await setSetting(env, 'admin_pw', await hashPassword('1234'));
       if ((await getSetting(env, 'auto_analyze')) == null) await setSetting(env, 'auto_analyze', '1');
+      if (!(await getSetting(env, 'cohorts_seeded'))) {
+        // 처음 한 번: 이미 등록된 프로젝트의 기수 + 현재 기수를 기수 목록에 넣는다
+        const t = nowIso();
+        const d = new Date(Date.now() + 9 * 3600_000); // 한국 시간
+        await env.DB.batch([
+          env.DB.prepare('INSERT OR IGNORE INTO cohorts(year, term, created_at) SELECT DISTINCT cohort_year, cohort_term, ? FROM projects').bind(t),
+          env.DB.prepare('INSERT OR IGNORE INTO cohorts(year, term, created_at) VALUES(?, ?, ?)').bind(d.getUTCFullYear(), d.getUTCMonth() < 6 ? 1 : 2, t),
+        ]);
+        await setSetting(env, 'cohorts_seeded', '1');
+      }
     })().catch((e) => {
       ready = null;
       throw e;
@@ -171,7 +182,7 @@ function validateInput(b, { requirePassword }) {
   const url = str(b.url, 300);
   const password = typeof b.password === 'string' ? b.password : '';
   if (!Number.isInteger(cohortYear) || cohortYear < 2000 || cohortYear > 2100) return { error: '기수(년도)를 선택하세요.' };
-  if (cohortTerm !== 1 && cohortTerm !== 2) return { error: '기수(1기/2기)를 선택하세요.' };
+  if (!Number.isInteger(cohortTerm) || cohortTerm < 1 || cohortTerm > 9) return { error: '기수를 선택하세요.' };
   if (!name) return { error: '등록명(이름 또는 별명)을 입력하세요.' };
   if (!url) return { error: '깃허브 주소를 입력하세요.' };
   const parsed = parseGithubUrl(url);
@@ -182,6 +193,16 @@ function validateInput(b, { requirePassword }) {
   if ((requirePassword || password) && (password.length < 4 || password.length > 64))
     return { error: '비밀번호는 4~64자로 입력하세요.' };
   return { cohortYear, cohortTerm, name, field, summary, parsed, password };
+}
+
+const cohortExists = async (env, y, t) =>
+  !!(await env.DB.prepare('SELECT 1 FROM cohorts WHERE year = ? AND term = ?').bind(y, t).first());
+async function listCohorts(env) {
+  const { results } = await env.DB.prepare(
+    `SELECT c.year, c.term, (SELECT COUNT(*) FROM projects p WHERE p.cohort_year = c.year AND p.cohort_term = c.term) AS count
+     FROM cohorts c ORDER BY c.year DESC, c.term DESC`
+  ).all();
+  return results;
 }
 
 const TRANSIENT = /한도|연결할 수 없|API 오류/;
@@ -282,7 +303,7 @@ route('GET', '/api/health', async (req, env) => {
 
 route('GET', '/api/projects', async (req, env) => {
   const { results } = await env.DB.prepare(`SELECT ${LIST_COLS} FROM projects ORDER BY id DESC`).all();
-  return json({ projects: results.map((r) => toProject(r)) });
+  return json({ projects: results.map((r) => toProject(r)), cohorts: await listCohorts(env) });
 });
 
 route('GET', '/api/projects/(\\d+)', async (req, env, [id]) => {
@@ -296,6 +317,7 @@ route('POST', '/api/projects', async (req, env, _, ip) => {
   if (!rateLimit('reg:' + ip, 10, 10 * 60_000)) return fail(429, '등록 요청이 너무 많습니다. 잠시 후 다시 시도하세요.');
   const v = validateInput(await body(req), { requirePassword: true });
   if (v.error) return fail(400, v.error);
+  if (!(await cohortExists(env, v.cohortYear, v.cohortTerm))) return fail(400, '등록할 수 없는 기수입니다. 목록에서 기수를 다시 선택하세요.');
   const dup = await env.DB.prepare(
     'SELECT id FROM projects WHERE lower(url) = lower(?) AND cohort_year = ? AND cohort_term = ?'
   )
@@ -335,6 +357,8 @@ route('PUT', '/api/projects/(\\d+)', async (req, env, [idStr], ip) => {
   if (!(await authorizeProject(req, env, r, b.currentPassword))) return fail(403, '비밀번호가 일치하지 않습니다.');
   const v = validateInput({ ...b, password: b.newPassword || '' }, { requirePassword: false });
   if (v.error) return fail(400, v.error);
+  const sameCohort = v.cohortYear === r.cohort_year && v.cohortTerm === r.cohort_term;
+  if (!sameCohort && !(await cohortExists(env, v.cohortYear, v.cohortTerm))) return fail(400, '등록할 수 없는 기수입니다. 목록에서 기수를 다시 선택하세요.');
   const urlChanged = v.parsed.url.toLowerCase() !== r.url.toLowerCase();
   const data = urlChanged ? await gather(env, v.parsed) : null;
   await env.DB.prepare(
@@ -445,6 +469,29 @@ route('PUT', '/api/admin/settings', async (req, env) => {
     await setSetting(env, 'claude_model', m);
   }
   return json({ ok: true });
+});
+
+route('GET', '/api/cohorts', async (req, env) => json({ cohorts: await listCohorts(env) }));
+
+route('POST', '/api/admin/cohorts', async (req, env) => {
+  await requireAdmin(req, env);
+  const b = await body(req);
+  const year = Number(b.year);
+  const term = Number(b.term);
+  if (!Number.isInteger(year) || year < 2000 || year > 2100) return fail(400, '년도를 2000~2100 사이로 입력하세요.');
+  if (!Number.isInteger(term) || term < 1 || term > 9) return fail(400, '기수는 1~9 사이로 입력하세요.');
+  if (await cohortExists(env, year, term)) return fail(409, '이미 있는 기수입니다.');
+  await env.DB.prepare('INSERT INTO cohorts(year, term, created_at) VALUES(?, ?, ?)').bind(year, term, nowIso()).run();
+  return json({ cohorts: await listCohorts(env) }, 201);
+});
+
+route('DELETE', '/api/admin/cohorts/(\\d+)/(\\d+)', async (req, env, [y, t]) => {
+  await requireAdmin(req, env);
+  const n = (await env.DB.prepare('SELECT COUNT(*) AS n FROM projects WHERE cohort_year = ? AND cohort_term = ?').bind(Number(y), Number(t)).first()).n;
+  if (n > 0) return fail(409, `이 기수에 등록된 프로젝트가 ${n}개 있어 삭제할 수 없습니다. 프로젝트를 먼저 삭제하거나 다른 기수로 옮기세요.`);
+  const r = await env.DB.prepare('DELETE FROM cohorts WHERE year = ? AND term = ?').bind(Number(y), Number(t)).run();
+  if (!r.meta.changes) return fail(404, '없는 기수입니다.');
+  return json({ cohorts: await listCohorts(env) });
 });
 
 route('POST', '/api/admin/bridge/token', async (req, env) => {

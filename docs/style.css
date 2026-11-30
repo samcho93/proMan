@@ -305,3 +305,8 @@ textarea.input { resize: vertical; min-height: 96px; }
   box-shadow: 0 8px 30px rgba(0, 0, 0, 0.2); max-width: calc(100% - 32px);
 }
 .toast.error { background: var(--danger); color: #fff; }
+
+/* 관리자: 기수 관리 */
+.chip.cohort-item { display: inline-flex; align-items: center; gap: 6px; cursor: default; }
+.cohort-del { border: 0; background: transparent; color: var(--danger); font-size: 16px; line-height: 1; padding: 0 2px; cursor: pointer; border-radius: 4px; }
+.cohort-del:disabled { opacity: .35; cursor: not-allowed; }

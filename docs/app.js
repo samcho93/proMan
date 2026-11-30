@@ -42,6 +42,7 @@
     server: 'unknown', // unknown | ok | down
     health: null,
     projects: [],
+    cohorts: [], // 관리자가 만든 기수 목록 [{year, term, count}]
     loaded: false,
     filter: { q: '', cohort: '', field: '', sort: 'new' },
     adminToken: ssGet('proman.admin'),
@@ -216,6 +217,7 @@
     try {
       const d = await api('/api/projects');
       state.projects = d.projects || [];
+      state.cohorts = d.cohorts || [];
       state.loaded = true;
     } catch (e) {
       if (!(e instanceof ServerDownError)) toast(e.message, true);
@@ -224,6 +226,7 @@
 
   function cohortsOf(list) {
     const set = new Map();
+    for (const c of state.cohorts) if (c.count > 0) set.set(`${c.year}-${c.term}`, { y: c.year, t: c.term });
     for (const p of list) set.set(`${p.cohortYear}-${p.cohortTerm}`, { y: p.cohortYear, t: p.cohortTerm });
     return [...set.values()].sort((a, b) => b.y - a.y || b.t - a.t);
   }
@@ -598,12 +601,10 @@
   function renderRegister(app) {
     const ed = editing;
     const p = ed ? ed.project : null;
-    const thisYear = new Date().getFullYear();
-    const years = [];
-    for (let y = thisYear + 1; y >= thisYear - 4; y--) years.push(y);
-    if (p && !years.includes(p.cohortYear)) years.push(p.cohortYear);
-    const selYear = p ? p.cohortYear : thisYear;
-    const selTerm = p ? p.cohortTerm : (new Date().getMonth() < 6 ? 1 : 2);
+    const opts = state.cohorts.map((c) => ({ y: c.year, t: c.term }));
+    if (p && !opts.some((c) => c.y === p.cohortYear && c.t === p.cohortTerm)) opts.push({ y: p.cohortYear, t: p.cohortTerm });
+    opts.sort((a, b) => b.y - a.y || b.t - a.t);
+    const sel = p ? `${p.cohortYear}-${p.cohortTerm}` : opts[0] ? `${opts[0].y}-${opts[0].t}` : '';
 
     app.innerHTML = `
       <h1 class="page-title">${p ? '프로젝트 수정' : '프로젝트 등록'}</h1>
@@ -612,16 +613,11 @@
         <div class="form-grid">
           <div>
             <span class="field-label"><span class="num">1</span>기수</span>
-            <div class="inline">
-              <select class="input" name="cohortYear" style="width:auto" aria-label="년도">
-                ${years.map((y) => `<option value="${y}" ${y === selYear ? 'selected' : ''}>${y}년 (${String(y).slice(-2)}년)</option>`).join('')}
+            ${opts.length ? `<select class="input" name="cohort" style="width:auto;min-width:160px" aria-label="기수">
+                ${opts.map((c) => `<option value="${c.y}-${c.t}" ${`${c.y}-${c.t}` === sel ? 'selected' : ''}>${cohortLabel(c.y, c.t)} (${c.y}년)</option>`).join('')}
               </select>
-              <div class="seg" role="radiogroup" aria-label="기수">
-                <label><input type="radio" name="cohortTerm" value="1" ${selTerm === 1 ? 'checked' : ''}/>1기</label>
-                <label><input type="radio" name="cohortTerm" value="2" ${selTerm === 2 ? 'checked' : ''}/>2기</label>
-              </div>
-            </div>
-            <div class="field-help">1년에 2개 기수(1기·2기)가 운영됩니다. 예) 26년 1기</div>
+            <div class="field-help">자신이 속한 기수를 고르세요. 목록에 없으면 담당 선생님(관리자)께 기수 추가를 요청하세요.</div>`
+            : `<div class="alert warn" style="margin:0">아직 등록할 수 있는 기수가 없습니다. 담당 선생님(관리자)께 기수 추가를 요청하세요.</div>`}
           </div>
           <div>
             <label class="field-label" for="fName"><span class="num">2</span>등록명 (이름 또는 별명)</label>
@@ -679,8 +675,10 @@
         if ((v.password || '').length < 4) return msg('비밀번호는 4자 이상 입력하세요.');
         if (v.password !== v.password2) return msg('비밀번호 확인이 일치하지 않습니다.');
       }
+      if (!v.cohort) return msg('기수를 선택하세요.');
+      const [cy, ct] = v.cohort.split('-').map(Number);
       const payload = {
-        cohortYear: Number(v.cohortYear), cohortTerm: Number(v.cohortTerm),
+        cohortYear: cy, cohortTerm: ct,
         name: v.name.trim(), url: v.url.trim(), field: v.field.trim(), summary: v.summary.trim(),
       };
       const btn = $('#saveBtn');
@@ -845,6 +843,25 @@
       </div>
 
       <section class="card panel" style="margin-top:14px">
+        <h3>기수 관리 <span class="small muted">학생은 여기 있는 기수 중에서만 골라 등록할 수 있습니다</span></h3>
+        <div class="chips" style="margin:0 0 12px">
+          ${state.cohorts.length ? state.cohorts.map((c) => `<span class="chip cohort-item">${cohortLabel(c.year, c.term)} <span class="small muted">${c.year}년 · ${c.count}개</span>
+            <button class="cohort-del" data-cdel="${c.year}-${c.term}" title="${c.count ? '프로젝트가 있어 삭제할 수 없습니다' : '이 기수 삭제'}" aria-label="${cohortLabel(c.year, c.term)} 삭제" ${c.count ? 'disabled' : ''}>×</button></span>`).join('')
+            : '<span class="muted small">기수가 없습니다. 아래에서 추가하세요.</span>'}
+        </div>
+        <form id="cohortAdd" class="inline">
+          <select class="input" name="year" style="width:auto" aria-label="년도">
+            ${(() => { const y0 = new Date().getFullYear(); const ys = []; for (let y = y0 + 1; y >= y0 - 5; y--) ys.push(y); return ys.map((y) => `<option value="${y}" ${y === y0 ? 'selected' : ''}>${y}년</option>`).join(''); })()}
+          </select>
+          <select class="input" name="term" style="width:auto" aria-label="기수">
+            ${[1, 2, 3, 4].map((t) => `<option value="${t}">${t}기</option>`).join('')}
+          </select>
+          <button class="btn sm primary">기수 추가</button>
+        </form>
+        <p class="small muted" style="margin:8px 0 0">프로젝트가 등록된 기수는 삭제할 수 없습니다. 먼저 프로젝트를 삭제하거나 수정에서 다른 기수로 옮기세요.</p>
+      </section>
+
+      <section class="card panel" style="margin-top:14px">
         <h3>등록된 프로젝트 <span class="small muted">관리자는 비밀번호 없이 수정·삭제할 수 있습니다</span></h3>
         <div class="table-wrap"><table class="admin-table">
           <thead><tr><th>기수</th><th>등록명</th><th>프로젝트</th><th>분야</th><th>AI 분석</th><th></th></tr></thead>
@@ -934,6 +951,24 @@
         reload();
       } catch (err) { toast(err.message, true); }
     };
+    $('#cohortAdd').onsubmit = async (e) => {
+      e.preventDefault();
+      const f = Object.fromEntries(new FormData(e.target).entries());
+      try {
+        await api('/api/admin/cohorts', { method: 'POST', admin: true, body: { year: Number(f.year), term: Number(f.term) } });
+        toast(`${cohortLabel(f.year, f.term)}를 추가했습니다.`);
+        reload();
+      } catch (err) { toast(err.message, true); }
+    };
+    $$('[data-cdel]').forEach((b) => (b.onclick = async () => {
+      const [y, t] = b.dataset.cdel.split('-');
+      if (!confirm(`${cohortLabel(y, t)}를 삭제할까요?`)) return;
+      try {
+        await api(`/api/admin/cohorts/${y}/${t}`, { method: 'DELETE', admin: true });
+        toast(`${cohortLabel(y, t)}를 삭제했습니다.`);
+        reload();
+      } catch (err) { toast(err.message, true); }
+    }));
     $('#admMissing').onclick = queue('missing');
     $('#admAll').onclick = queue('all');
     $('#pwChange').onsubmit = async (e) => {
