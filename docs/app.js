@@ -5,6 +5,7 @@
   // ───────── 서버 주소 결정 ─────────
   const CFG = window.PROMAN_CONFIG || {};
   const LS_SERVER = 'proman.server';
+  const LS_ACCESS = 'proman.access'; // 외부 접속 승인 토큰 (접근 코드 확인 후 30일)
   const lsGet = (k) => { try { return localStorage.getItem(k); } catch { return null; } };
   const lsSet = (k, v) => { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} };
   const ssGet = (k) => { try { return sessionStorage.getItem(k); } catch { return null; } };
@@ -59,6 +60,10 @@
     adminToken: ssGet('proman.admin'),
     adminStatus: null,
     detailTimer: null,
+    locked: null, // 접근 제한: null | 'site'(사이트 전체 잠김) | 'admin'(관리자 페이지 잠김)
+    access: null,
+    adminDirty: false, // 관리자 화면에서 고치는 중이면 자동 새로고침 안 함
+    cameFromApp: false,
   };
 
   // ───────── 유틸 ─────────
@@ -76,11 +81,11 @@
   const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); }; };
 
   class ServerDownError extends Error {}
+  class LockedError extends ServerDownError {} // 접근 코드가 필요함 (화면은 잠금 안내로 바뀌므로 조용히 처리)
 
   async function api(path, { method = 'GET', body, admin = false } = {}) {
-    const headers = { 'X-Voter': voterId };
+    const headers = apiHeaders(admin);
     if (body !== undefined) headers['Content-Type'] = 'application/json';
-    if (admin && state.adminToken) headers.Authorization = `Bearer ${state.adminToken}`;
     let res;
     try {
       res = await fetch(apiBase() + path, {
@@ -97,6 +102,15 @@
     let data = null;
     try { data = await res.json(); } catch {}
     if (!res.ok) {
+      if (res.status === 403 && data && data.code === 'ACCESS_REQUIRED') {
+        lsSet(LS_ACCESS, null);
+        const next = data.scope === 'site' ? 'site' : 'admin';
+        if (state.locked !== next) {
+          state.locked = next;
+          render();
+        }
+        throw new LockedError(data.error);
+      }
       if (res.status === 401 && admin) {
         state.adminToken = null;
         ssSet('proman.admin', null);
@@ -137,6 +151,7 @@
   async function checkHealth() {
     try {
       state.health = await api('/api/health');
+      applyAccess(state.health.access);
     } catch {}
   }
 
@@ -156,10 +171,475 @@
       bindDown();
       return;
     }
+    if (state.locked === 'site' || (state.locked === 'admin' && r.path === 'admin')) {
+      closePdfView();
+      app.innerHTML = gateView();
+      bindGate();
+      return;
+    }
+    if (r.path !== 'pdf') closePdfView();
+    if (r.path === 'pdf' && r.id) return renderPdf(app, Number(r.id));
     if (r.path === 'register') return renderRegister(app);
     if (r.path === 'admin') return renderAdmin(app);
     renderList(app);
     if (r.path === 'p' && r.id) openDetail(Number(r.id), false);
+  }
+
+  // ───────── 접근 제한 (외부 접속 시 접근 코드) ─────────
+  function gateView() {
+    const a = state.access || {};
+    const adminOnly = state.locked === 'admin';
+    return `
+      <section class="card down-box gate-box">
+        <div class="down-icon gate-icon" aria-hidden="true">
+          <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+        </div>
+        <h2>${adminOnly ? '관리자 페이지는 교육원 내부에서만 열 수 있습니다' : '교육원 내부에서만 접속할 수 있습니다'}</h2>
+        <p>외부에서 접속하셨습니다. 담당 선생님(관리자)께 받은 <b>접근 코드</b>를 입력하세요.</p>
+        <form id="gateForm" class="gate-form">
+          <input class="input" id="gateCode" type="password" autocomplete="off" placeholder="접근 코드" aria-label="접근 코드" required />
+          <button class="btn primary">확인</button>
+        </form>
+        <div id="gateMsg"></div>
+        <p class="small muted" style="margin-top:14px">확인되면 이 브라우저에서는 ${a.days || 30}일 동안 다시 묻지 않습니다.${a.ip ? `<br>지금 접속한 IP: <code>${esc(a.ip)}</code>` : ''}</p>
+        ${adminOnly ? '<p class="small"><a href="#/">← 프로젝트 목록으로</a></p>' : ''}
+      </section>`;
+  }
+  function bindGate() {
+    const f = $('#gateForm');
+    if (!f) return;
+    setTimeout(() => $('#gateCode') && $('#gateCode').focus(), 30);
+    f.onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $('button', f);
+      btn.disabled = true;
+      try {
+        const d = await api('/api/access/unlock', { method: 'POST', body: { code: $('#gateCode').value } });
+        lsSet(LS_ACCESS, d.token);
+        state.locked = null;
+        toast('확인되었습니다.');
+        await boot();
+      } catch (err) {
+        btn.disabled = false;
+        if (err instanceof ServerDownError) return;
+        $('#gateMsg').innerHTML = `<div class="alert error" style="margin-top:10px">${esc(err.message)}</div>`;
+      }
+    };
+  }
+  function applyAccess(a) {
+    if (!a) return;
+    state.access = a;
+    const next = a.locked ? 'site' : a.adminLocked ? 'admin' : null;
+    if (next !== state.locked) {
+      state.locked = next;
+      render();
+    }
+  }
+
+  // ───────── PDF ─────────
+  const fmtSize = (n) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)}MB` : `${Math.max(1, Math.round(n / 1024))}KB`);
+  const PDF_MAX = 20 * 1024 * 1024;
+
+  function bytesToB64(u8) {
+    let s = '';
+    for (let i = 0; i < u8.length; i += 0x8000) s += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+    return btoa(s);
+  }
+  function b64ToBytes(b64) {
+    const s = atob(b64);
+    const u = new Uint8Array(s.length);
+    for (let i = 0; i < s.length; i++) u[i] = s.charCodeAt(i);
+    return u;
+  }
+  function apiHeaders(admin) {
+    const h = { 'X-Voter': voterId };
+    const acc = lsGet(LS_ACCESS);
+    if (acc) h['X-Access'] = acc;
+    if (admin && state.adminToken) h.Authorization = `Bearer ${state.adminToken}`;
+    return h;
+  }
+
+  // 파일을 1MB씩 나눠 올린다. onProgress(0~1)
+  async function uploadPdf(projectId, file, { password, admin }, onProgress = () => {}) {
+    if (!file) return null;
+    if (file.size > PDF_MAX) throw new Error('PDF는 20MB 이하만 올릴 수 있습니다.');
+    const head = new Uint8Array(await file.slice(0, 5).arrayBuffer());
+    if (String.fromCharCode(...head) !== '%PDF-') throw new Error('PDF 파일이 아닙니다. (.pdf 파일만 올릴 수 있습니다)');
+    const s = await api(`/api/projects/${projectId}/pdf`, { method: 'POST', admin, body: { password: password || '', name: file.name, size: file.size } });
+    for (let i = 0; i < s.chunks; i++) {
+      const part = new Uint8Array(await file.slice(i * s.chunkSize, (i + 1) * s.chunkSize).arrayBuffer());
+      let res;
+      for (let tryNo = 0; tryNo < 3; tryNo++) {
+        try {
+          res = await fetch(`${apiBase()}/api/pdf-uploads/${s.uploadId}/${i}`, { method: 'PUT', headers: { ...apiHeaders(false), 'Content-Type': 'text/plain' }, body: bytesToB64(part) });
+          if (res.ok || res.status < 500) break;
+        } catch (e) {
+          if (tryNo === 2) throw new Error('업로드 중 연결이 끊겼습니다. 다시 시도하세요.');
+        }
+      }
+      if (!res.ok) {
+        let m = '';
+        try { m = (await res.json()).error; } catch {}
+        throw new Error(m || `업로드 실패 (${res.status})`);
+      }
+      onProgress((i + 1) / s.chunks);
+    }
+    const d = await api(`/api/pdf-uploads/${s.uploadId}/finish`, { method: 'POST', body: {} });
+    return d.pdf;
+  }
+
+  // PDF 내려받기 → Uint8Array (조각을 받아 브라우저에서 합침)
+  const pdfCache = new Map(); // projectId -> { meta, bytes }
+  async function fetchPdf(id, onProgress = () => {}) {
+    const d = await api(`/api/projects/${id}/pdf`);
+    const meta = d.pdf;
+    const hit = pdfCache.get(id);
+    if (hit && hit.meta.uploadId === meta.uploadId) return hit;
+    const out = new Uint8Array(meta.size);
+    let pos = 0;
+    for (let i = 0; i < meta.chunks; i++) {
+      let res;
+      try {
+        res = await fetch(`${apiBase()}/api/pdf/${meta.uploadId}/${i}`, { headers: apiHeaders(false) });
+      } catch {
+        throw new Error('PDF를 받는 중 연결이 끊겼습니다.');
+      }
+      if (!res.ok) throw new Error(`PDF를 불러오지 못했습니다 (${res.status})`);
+      const part = b64ToBytes(await res.text());
+      out.set(part, pos);
+      pos += part.length;
+      onProgress((i + 1) / meta.chunks);
+    }
+    const r = { meta, bytes: out };
+    pdfCache.clear();
+    pdfCache.set(id, r);
+    return r;
+  }
+
+  let pdfjsReady = null;
+  function loadPdfJs() {
+    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+    if (!pdfjsReady) {
+      pdfjsReady = new Promise((resolve, reject) => {
+        const sc = document.createElement('script');
+        sc.src = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js';
+        sc.onload = () => {
+          if (!window.pdfjsLib) return reject(new Error('pdf.js'));
+          window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+          resolve(window.pdfjsLib);
+        };
+        sc.onerror = () => { pdfjsReady = null; reject(new Error('pdf.js')); };
+        document.head.appendChild(sc);
+      });
+    }
+    return pdfjsReady;
+  }
+
+  // 별도 화면: #/pdf/:id
+  let pdfView = null; // { id, doc, scale, url, observer }
+  function closePdfView() {
+    if (!pdfView) return;
+    if (pdfView.observer) pdfView.observer.disconnect();
+    if (pdfView.url) URL.revokeObjectURL(pdfView.url);
+    if (pdfView.doc) pdfView.doc.destroy();
+    window.removeEventListener('resize', pdfView.onResize);
+    pdfView = null;
+    document.body.classList.remove('pdf-mode');
+  }
+
+  async function renderPdf(app, id) {
+    closePdfView();
+    const view = { id, scale: 0, onResize: null };
+    pdfView = view;
+    document.body.classList.add('pdf-mode');
+    const p = state.projects.find((x) => x.id === id);
+    const title = p ? p.title || p.repo || '프로젝트' : 'PDF';
+    app.innerHTML = `
+      <div class="pdf-view">
+        <div class="pdf-bar card">
+          <button class="btn sm" id="pdfBack">← 돌아가기</button>
+          <div class="pdf-title">
+            <strong>${esc(title)}</strong>
+            <span class="small muted" id="pdfInfo">${p ? `${esc(p.name)} · ${cohortLabel(p.cohortYear, p.cohortTerm)}` : ''}${p && p.pdf ? ` · ${esc(p.pdf.name)} (${fmtSize(p.pdf.size)})` : ''}</span>
+          </div>
+          <div class="pdf-tools">
+            <button class="btn sm" id="pdfOut" aria-label="축소" title="축소" disabled>−</button>
+            <span class="pdf-zoom small" id="pdfZoom">맞춤</span>
+            <button class="btn sm" id="pdfIn" aria-label="확대" title="확대" disabled>＋</button>
+            <button class="btn sm" id="pdfFit" title="화면 폭에 맞추기" disabled>맞춤</button>
+            <a class="btn sm" id="pdfOpen" target="_blank" rel="noopener" aria-disabled="true">새 창</a>
+            <a class="btn sm primary" id="pdfDown" aria-disabled="true">다운로드</a>
+          </div>
+        </div>
+        <div class="pdf-pages" id="pdfPages"><div class="empty"><span class="spinner"></span> <span id="pdfProg">PDF 불러오는 중…</span></div></div>
+      </div>`;
+    $('#pdfBack').onclick = () => {
+      if (history.length > 1 && state.cameFromApp) history.back();
+      else location.hash = p ? `#/p/${id}` : '#/';
+    };
+
+    let file;
+    try {
+      [file] = await Promise.all([
+        fetchPdf(id, (r) => { const el = $('#pdfProg'); if (el && pdfView === view) el.textContent = `PDF 불러오는 중… ${Math.round(r * 100)}%`; }),
+        loadPdfJs().catch(() => null),
+      ]);
+    } catch (e) {
+      if (pdfView !== view) return;
+      if (e instanceof ServerDownError || e instanceof LockedError) return;
+      $('#pdfPages').innerHTML = `<div class="card empty">${esc(e.message)}<br><br><a class="btn" href="#/">목록으로</a></div>`;
+      return;
+    }
+    if (pdfView !== view) return;
+    const { meta, bytes } = file;
+    $('#pdfInfo').textContent = `${p ? `${p.name} · ${cohortLabel(p.cohortYear, p.cohortTerm)} · ` : ''}${meta.name} (${fmtSize(meta.size)})`;
+    view.url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' }));
+    const open = $('#pdfOpen');
+    open.href = view.url;
+    open.removeAttribute('aria-disabled');
+    const down = $('#pdfDown');
+    down.href = view.url;
+    down.download = meta.name;
+    down.removeAttribute('aria-disabled');
+
+    const pages = $('#pdfPages');
+    if (!window.pdfjsLib) {
+      // pdf.js를 못 불러오면 브라우저 기본 PDF 보기
+      pages.innerHTML = `<iframe class="pdf-frame" src="${view.url}" title="${esc(meta.name)}"></iframe>`;
+      return;
+    }
+    try {
+      view.doc = await window.pdfjsLib.getDocument({ data: bytes.slice() }).promise;
+    } catch {
+      if (pdfView !== view) return;
+      pages.innerHTML = `<div class="card empty">PDF를 열 수 없습니다. 파일이 손상되었을 수 있습니다.<br><br><a class="btn" href="${view.url}" download="${esc(meta.name)}">파일 내려받기</a></div>`;
+      return;
+    }
+    if (pdfView !== view) return;
+    const first = await view.doc.getPage(1);
+    const base = first.getViewport({ scale: 1 });
+    const fitScale = () => Math.min(2.5, Math.max(0.3, Math.min(pages.clientWidth - 2, 980) / base.width)); // 넓은 화면에서도 읽기 좋은 폭
+    view.fit = true;
+    view.scale = fitScale();
+
+    const draw = () => {
+      if (view.observer) view.observer.disconnect();
+      $('#pdfZoom').textContent = view.fit ? '맞춤' : `${Math.round(view.scale * 100)}%`;
+      pages.innerHTML = Array.from({ length: view.doc.numPages }, (_, i) =>
+        `<div class="pdf-page" data-page="${i + 1}" style="width:${Math.floor(base.width * view.scale)}px;height:${Math.floor(base.height * view.scale)}px"><span class="pdf-pno">${i + 1} / ${view.doc.numPages}</span></div>`).join('');
+      view.observer = new IntersectionObserver((ents) => {
+        ents.forEach((en) => {
+          if (!en.isIntersecting || en.target.dataset.done) return;
+          en.target.dataset.done = '1';
+          drawPage(en.target, Number(en.target.dataset.page));
+        });
+      }, { rootMargin: '600px 0px' });
+      $$('.pdf-page', pages).forEach((el) => view.observer.observe(el));
+    };
+    const drawPage = async (el, n) => {
+      const scale = view.scale;
+      try {
+        const page = await view.doc.getPage(n);
+        if (pdfView !== view || scale !== view.scale) return;
+        const vp = page.getViewport({ scale });
+        el.style.width = `${Math.floor(vp.width)}px`;
+        el.style.height = `${Math.floor(vp.height)}px`;
+        const dpr = Math.min(window.devicePixelRatio || 1, 2);
+        const c = document.createElement('canvas');
+        c.width = Math.floor(vp.width * dpr);
+        c.height = Math.floor(vp.height * dpr);
+        c.style.width = `${Math.floor(vp.width)}px`;
+        c.style.height = `${Math.floor(vp.height)}px`;
+        await page.render({ canvasContext: c.getContext('2d'), viewport: vp, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null }).promise;
+        if (pdfView !== view || scale !== view.scale) return;
+        el.prepend(c);
+      } catch {}
+    };
+    const zoom = (k) => {
+      view.fit = k === 'fit';
+      view.scale = view.fit ? fitScale() : Math.min(4, Math.max(0.3, Math.round(view.scale * k * 100) / 100));
+      draw();
+    };
+    $('#pdfIn').onclick = () => zoom(1.25);
+    $('#pdfOut').onclick = () => zoom(0.8);
+    $('#pdfFit').onclick = () => zoom('fit');
+    ['#pdfIn', '#pdfOut', '#pdfFit'].forEach((s) => ($(s).disabled = false));
+    let rt;
+    view.onResize = () => { clearTimeout(rt); rt = setTimeout(() => { if (pdfView === view && view.fit && Math.abs(fitScale() - view.scale) > 0.02) zoom('fit'); }, 200); };
+    window.addEventListener('resize', view.onResize);
+    draw();
+  }
+
+  // ───────── 관리자: 접근 제한 · 접속 기록 ─────────
+  const KIND = {
+    visit: ['방문', ''],
+    pdf: ['PDF 열람', ''],
+    blocked: ['차단 (코드 필요)', 'warn'],
+    'code-ok': ['접근 코드 확인', 'ok'],
+    'code-fail': ['접근 코드 틀림', 'danger'],
+    'admin-login': ['관리자 로그인', 'ok'],
+    'admin-fail': ['관리자 로그인 실패', 'danger'],
+  };
+  function uaShort(ua) {
+    if (!ua) return '-';
+    const os = /Android/i.test(ua) ? 'Android' : /iPhone|iPad|iPod/i.test(ua) ? 'iOS' : /Windows/i.test(ua) ? 'Windows' : /Mac OS X/i.test(ua) ? 'macOS' : /Linux/i.test(ua) ? 'Linux' : '';
+    const br = /Edg\//.test(ua) ? 'Edge' : /Whale\//.test(ua) ? 'Whale' : /SamsungBrowser/.test(ua) ? 'Samsung' : /Chrome\//.test(ua) ? 'Chrome' : /Firefox\//.test(ua) ? 'Firefox' : /Safari\//.test(ua) ? 'Safari' : /curl|bot|spider|crawl/i.test(ua) ? '봇/도구' : '기타';
+    return os ? `${br} · ${os}` : br;
+  }
+  const fmtTime = (ms) => {
+    const d = new Date(ms);
+    return `${d.getMonth() + 1}/${d.getDate()} ${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  };
+  const whereBadge = (inside) => (inside ? '<span class="badge ok">내부</span>' : '<span class="badge">외부</span>');
+
+  function accessPanelHtml(a) {
+    const scopes = [['off', '제한 없음', '누구나 접속'], ['admin', '관리자 페이지만', '외부에서는 관리자 페이지에 코드 필요'], ['site', '사이트 전체', '외부에서는 사이트 전체에 코드 필요']];
+    return `
+      <section class="card panel" style="margin-bottom:14px" id="accessPanel">
+        <h3>접근 제한 ${a.scope === 'off' ? '<span class="badge">꺼짐</span>' : `<span class="badge ok">${a.scope === 'site' ? '사이트 전체' : '관리자 페이지'} 보호 중</span>`}</h3>
+        <p class="small muted" style="margin:0 0 12px">허용 IP 대역(교육원 내부)에서는 그대로 접속하고, 그 밖(외부)에서는 아래 <b>접근 코드</b>를 입력해야 들어올 수 있습니다. Claude 브리지는 토큰으로 따로 인증하므로 영향을 받지 않습니다.</p>
+        <div class="scope-pick" role="radiogroup" aria-label="적용 범위">
+          ${scopes.map(([v, t, d]) => `<label class="scope-opt ${a.scope === v ? 'on' : ''}"><input type="radio" name="accScope" value="${v}" ${a.scope === v ? 'checked' : ''}/><b>${t}</b><span class="small muted">${d}</span></label>`).join('')}
+        </div>
+        <div class="admin-grid" style="margin-top:14px">
+          <div>
+            <label class="field-label" for="accRanges">허용 IP 대역 <span class="small muted">(한 줄에 하나, # 뒤는 메모)</span></label>
+            <textarea class="input mono" id="accRanges" rows="5" spellcheck="false" placeholder="203.0.113.0/24   # 교육원&#10;198.51.100.7">${esc(a.ranges)}</textarea>
+            <div class="field-help">교육원 PC가 인터넷에 나갈 때 쓰는 <b>공인 IP</b>를 적습니다. 192.168.x.x 같은 내부망 주소가 아닙니다. 교육원 PC에서 이 페이지를 열어 <b>현재 IP 추가</b>를 누르거나, 아래 접속 기록에서 확인하세요. 예) <code>203.0.113.0/24</code>, <code>2001:db8::/48</code></div>
+            <div class="inline" style="margin-top:8px">
+              <span class="small">지금 접속한 IP: <code>${esc(a.ip)}</code> ${whereBadge(a.inside)}</span>
+              <button type="button" class="btn sm" id="accAddMe">현재 IP 추가</button>
+            </div>
+          </div>
+          <div>
+            <label class="field-label" for="accCode">외부 접근 코드 ${a.hasCode ? '<span class="badge ok">설정됨</span>' : '<span class="badge warn">없음</span>'}</label>
+            <input class="input" id="accCode" type="password" autocomplete="new-password" maxlength="64" placeholder="${a.hasCode ? '바꿀 때만 입력 (4자 이상)' : '새 접근 코드 (4자 이상)'}" />
+            <div class="field-help">외부 학생에게 알려 줄 코드입니다. 한 번 확인된 브라우저는 ${a.days}일 동안 다시 묻지 않습니다. 코드를 바꾸면 기존에 코드로 들어온 브라우저는 모두 다시 입력해야 합니다.</div>
+            <label class="switch" style="margin-top:8px"><input type="checkbox" id="accReset" /> 코드는 그대로 두고 기존 외부 승인만 모두 해제</label>
+          </div>
+        </div>
+        <div id="accMsg"></div>
+        <div class="form-actions" style="margin-top:10px"><button class="btn primary" id="accSave">접근 제한 저장</button></div>
+      </section>`;
+  }
+
+  function bindAccessPanel(a, onSaved) {
+    const panel = $('#accessPanel');
+    const dirty = () => (state.adminDirty = true);
+    $$('input, textarea', panel).forEach((el) => el.addEventListener('input', dirty));
+    $$('input[name=accScope]', panel).forEach((r) => (r.onchange = () => {
+      dirty();
+      $$('.scope-opt', panel).forEach((l) => l.classList.toggle('on', $('input', l).checked));
+    }));
+    $('#accAddMe').onclick = () => {
+      const ta = $('#accRanges');
+      if (ta.value.split('\n').some((l) => l.replace(/#.*/, '').trim() === a.ip)) return toast('이미 목록에 있습니다.');
+      ta.value = (ta.value.trim() ? ta.value.trim() + '\n' : '') + `${a.ip}   # ${fmtDate(new Date().toISOString())} 추가`;
+      dirty();
+      toast('추가했습니다. "접근 제한 저장"을 눌러야 적용됩니다.');
+    };
+    $('#accSave').onclick = async () => {
+      const scope = ($('input[name=accScope]:checked', panel) || {}).value || 'off';
+      const msg = (t, cls = 'error') => ($('#accMsg').innerHTML = t ? `<div class="alert ${cls}" style="margin-top:10px">${t}</div>` : '');
+      const code = $('#accCode').value;
+      if (code && code.length < 4) return msg('접근 코드는 4자 이상으로 정하세요.');
+      if (scope !== 'off' && !code && !a.hasCode) return msg('외부 접속용 접근 코드를 먼저 정하세요.');
+      try {
+        const r = await api('/api/admin/access', { method: 'PUT', admin: true, body: { scope, ranges: $('#accRanges').value, code, resetTokens: $('#accReset').checked } });
+        if (r.token) lsSet(LS_ACCESS, r.token);
+        state.adminDirty = false;
+        toast(scope === 'off' ? '접근 제한을 껐습니다.' : '접근 제한을 저장했습니다.');
+        onSaved();
+      } catch (err) {
+        if (err instanceof ServerDownError) return;
+        msg(esc(err.message));
+      }
+    };
+  }
+
+  const logState = { days: 7, view: 'ip', ip: '' };
+  async function drawAccessLog() {
+    const area = $('#logArea');
+    if (!area) return;
+    area.innerHTML = '<div class="empty small"><span class="spinner"></span> 불러오는 중…</div>';
+    let d;
+    try {
+      d = await api(`/api/admin/access-log?days=${logState.days}${logState.ip ? `&ip=${encodeURIComponent(logState.ip)}` : ''}`, { admin: true });
+    } catch (e) {
+      if (e instanceof ServerDownError) return;
+      area.innerHTML = `<div class="alert error">${esc(e.message)}</div>`;
+      return;
+    }
+    if (!$('#logArea')) return;
+    $$('[data-logview]').forEach((b) => b.classList.toggle('on', b.dataset.logview === (logState.ip ? 'all' : logState.view)));
+    const filt = logState.ip ? `<div class="result-info" style="margin:0 0 8px"><span><b>${esc(logState.ip)}</b> 의 기록</span><button class="btn sm" id="logClearIp">✕ 전체 보기</button></div>` : '';
+    if (!logState.ip && logState.view === 'ip') {
+      const list = d.byIp;
+      area.innerHTML = list.length ? `<table class="admin-table log-table">
+        <thead><tr><th>IP</th><th>구분</th><th>방문</th><th>PDF</th><th>차단·코드</th><th>마지막 접속</th><th>처음</th><th></th></tr></thead>
+        <tbody>${list.map((r) => `<tr>
+          <td><button class="linklike mono" data-logip="${esc(r.ip)}" title="이 IP의 기록 보기">${esc(r.ip)}</button>${r.country ? ` <span class="small muted">${esc(r.country)}</span>` : ''}</td>
+          <td>${whereBadge(r.inside)}</td>
+          <td>${r.visits || 0}</td><td>${r.pdfs || 0}</td>
+          <td>${r.blocked || r.codes ? `${r.blocked || 0} / ${r.codes || 0}` : '-'}</td>
+          <td class="nowrap">${fmtTime(r.last)}</td><td class="nowrap small muted">${fmtTime(r.first)}</td>
+          <td>${r.inside ? '' : `<button class="btn sm" data-allowip="${esc(r.ip)}" title="허용 IP 대역에 추가">허용 추가</button>`}</td>
+        </tr>`).join('')}</tbody></table>` : '<div class="empty small">이 기간에 기록이 없습니다.</div>';
+    } else {
+      const list = d.rows;
+      area.innerHTML = filt + (list.length ? `<table class="admin-table log-table">
+        <thead><tr><th>시간</th><th>IP</th><th>구분</th><th>종류</th><th>브라우저</th></tr></thead>
+        <tbody>${list.map((r) => {
+          const k = KIND[r.kind] || [r.kind, ''];
+          return `<tr>
+            <td class="nowrap">${fmtTime(r.at)}</td>
+            <td><button class="linklike mono" data-logip="${esc(r.ip)}">${esc(r.ip)}</button>${r.country ? ` <span class="small muted">${esc(r.country)}</span>` : ''}</td>
+            <td>${whereBadge(r.inside)}</td>
+            <td><span class="badge ${k[1]}">${esc(k[0])}</span>${r.kind === 'pdf' && r.path ? ` <a class="small" href="#${esc(r.path)}">${esc(r.path.replace('/p/', '#'))}</a>` : ''}</td>
+            <td class="small" title="${esc(r.ua || '')}">${esc(uaShort(r.ua))}</td>
+          </tr>`;
+        }).join('')}</tbody></table>${list.length >= 500 ? '<p class="small muted">최근 500건까지만 표시합니다.</p>' : ''}` : '<div class="empty small">이 기간에 기록이 없습니다.</div>');
+    }
+    $$('[data-logip]', area).forEach((b) => (b.onclick = () => { logState.ip = b.dataset.logip; drawAccessLog(); }));
+    if ($('#logClearIp')) $('#logClearIp').onclick = () => { logState.ip = ''; drawAccessLog(); };
+    $$('[data-allowip]', area).forEach((b) => (b.onclick = () => {
+      const ta = $('#accRanges');
+      if (!ta) return;
+      ta.value = (ta.value.trim() ? ta.value.trim() + '\n' : '') + b.dataset.allowip;
+      state.adminDirty = true;
+      ta.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      toast('허용 IP 대역에 넣었습니다. "접근 제한 저장"을 눌러야 적용됩니다.');
+    }));
+  }
+
+  function logPanelHtml() {
+    return `
+      <section class="card panel" style="margin-top:14px">
+        <h3>접속 기록 <span class="small muted">90일 보관 · 같은 IP의 방문은 10분에 한 번 기록</span></h3>
+        <div class="log-tools">
+          <select class="input" id="logDays" style="width:auto" aria-label="기간">
+            ${[[1, '오늘·최근 24시간'], [7, '최근 7일'], [30, '최근 30일'], [90, '최근 90일']].map(([v, t]) => `<option value="${v}" ${logState.days === v ? 'selected' : ''}>${t}</option>`).join('')}
+          </select>
+          <div class="seg" role="group" aria-label="보기 방식">
+            <button data-logview="ip" class="${logState.view === 'ip' && !logState.ip ? 'on' : ''}">IP별</button>
+            <button data-logview="all" class="${logState.view === 'all' || logState.ip ? 'on' : ''}">전체 기록</button>
+          </div>
+          <button class="btn sm" id="logReload">새로고침</button>
+          <button class="btn sm danger" id="logWipe" style="margin-left:auto">기록 비우기</button>
+        </div>
+        <div class="table-wrap" id="logArea"></div>
+      </section>`;
+  }
+  function bindLogPanel() {
+    $('#logDays').onchange = (e) => { logState.days = Number(e.target.value); drawAccessLog(); };
+    $$('[data-logview]').forEach((b) => (b.onclick = () => { logState.view = b.dataset.logview; logState.ip = ''; drawAccessLog(); }));
+    $('#logReload').onclick = drawAccessLog;
+    $('#logWipe').onclick = async () => {
+      if (!confirm('접속 기록을 모두 지울까요? 되돌릴 수 없습니다.')) return;
+      try { await api('/api/admin/access-log', { method: 'DELETE', admin: true }); toast('접속 기록을 비웠습니다.'); drawAccessLog(); }
+      catch (err) { toast(err.message, true); }
+    };
+    drawAccessLog();
   }
 
   // ───────── 서버 꺼짐 화면 ─────────
@@ -413,6 +893,7 @@
             ${likeBtn(p)}
             ${p.repoUrl ? `<a class="btn sm" href="${esc(p.repoUrl)}" target="_blank" rel="noopener noreferrer" data-stop>GitHub</a>` : ''}
             ${p.pagesUrl ? `<a class="btn sm" href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer" data-stop>웹페이지</a>` : ''}
+            ${p.pdf ? `<a class="btn sm pdf-btn" href="#/pdf/${p.id}" data-stop title="PDF 보기 · ${esc(p.pdf.name)} (${fmtSize(p.pdf.size)})">PDF</a>` : ''}
           </div>
           <div class="row-meta">${p.analysisStatus === 'done' ? '' : `<span class="badge ${st.c}">${st.t}</span> `}${fmtDate(p.createdAt)}</div>
         </div>
@@ -635,6 +1116,7 @@
           ${likeBtn(p, '')}
           ${p.repoUrl ? `<a class="btn" href="${esc(p.repoUrl)}" target="_blank" rel="noopener noreferrer">GitHub 저장소 열기 ↗</a>` : ''}
           ${p.pagesUrl ? `<a class="btn primary" href="${esc(p.pagesUrl)}" target="_blank" rel="noopener noreferrer">${isSite ? '사이트 열기' : '웹페이지 열기'} ↗</a>` : ''}
+          ${p.pdf ? `<a class="btn pdf-btn" href="#/pdf/${p.id}" title="${esc(p.pdf.name)}">PDF 보기 <span class="small">${fmtSize(p.pdf.size)}</span></a>` : ''}
         </div>
       </div>
       <div class="tabs" role="tablist">
@@ -861,6 +1343,13 @@
             </div>
             <div class="field-help">비밀번호는 암호화되어 저장되며, 잊어버리면 관리자에게 수정·삭제를 요청하세요.</div>
           </div>
+          <div>
+            <label class="field-label" for="fPdf"><span class="num">7</span>PDF 자료 (선택)</label>
+            ${p && p.pdf ? `<div class="pdf-cur"><span class="pdf-ico" aria-hidden="true">PDF</span><span class="pdf-cur-name">${esc(p.pdf.name)} <span class="small muted">${fmtSize(p.pdf.size)}</span></span>
+              <label class="switch small"><input type="checkbox" id="pdfDel" /> 삭제</label></div>` : ''}
+            <input class="input" id="fPdf" type="file" accept="application/pdf,.pdf" />
+            <div class="field-help">발표 자료·보고서 등을 PDF로 올리면 목록에 <b>[PDF]</b> 버튼이 생겨 바로 볼 수 있습니다. 20MB 이하.${p && p.pdf ? ' 새 파일을 고르면 기존 PDF를 바꿉니다.' : ''}</div>
+          </div>
           <div id="formMsg"></div>
           <div class="form-actions">
             <a class="btn" href="#/" id="cancelBtn">취소</a>
@@ -891,6 +1380,9 @@
         if (v.password !== v.password2) return msg('비밀번호 확인이 일치하지 않습니다.');
       }
       if (!v.cohort) return msg('기수를 선택하세요.');
+      const pdfFile = $('#fPdf').files[0] || null;
+      if (pdfFile && pdfFile.size > PDF_MAX) return msg('PDF는 20MB 이하만 올릴 수 있습니다.');
+      if (pdfFile && !/\.pdf$/i.test(pdfFile.name) && pdfFile.type !== 'application/pdf') return msg('PDF 파일(.pdf)만 올릴 수 있습니다.');
       const [cy, ct] = v.cohort.split('-').map(Number);
       const payload = {
         cohortYear: cy, cohortTerm: ct,
@@ -909,8 +1401,21 @@
         } else {
           d = await api('/api/projects', { method: 'POST', body: { ...payload, password: v.password } });
         }
+        // PDF 올리기 / 삭제 (프로젝트 저장 후)
+        const auth = p ? { password: ed.viaAdmin ? '' : v.password || ed.password, admin: !!ed.viaAdmin } : { password: v.password, admin: false };
+        let pdfErr = null;
+        if (pdfFile) {
+          msg('<span class="spinner"></span> PDF 올리는 중… 0%', 'info');
+          try {
+            await uploadPdf(d.project.id, pdfFile, auth, (r) => msg(`<span class="spinner"></span> PDF 올리는 중… ${Math.round(r * 100)}%`, 'info'));
+          } catch (e2) { pdfErr = e2.message; }
+        } else if ($('#pdfDel') && $('#pdfDel').checked) {
+          try { await api(`/api/projects/${d.project.id}/pdf`, { method: 'DELETE', admin: auth.admin, body: { password: auth.password } }); }
+          catch (e2) { pdfErr = e2.message; }
+        }
         editing = null;
-        toast(p ? '수정되었습니다.' : state.health?.bridge?.online ? '등록되었습니다! AI 분석이 곧 진행됩니다.' : '등록되었습니다! AI 분석은 관리자 브리지가 켜지면 진행됩니다.');
+        if (pdfErr) toast(`프로젝트는 저장했지만 PDF 처리에 실패했습니다: ${pdfErr}`, true);
+        else toast(p ? '수정되었습니다.' : state.health?.bridge?.online ? '등록되었습니다! AI 분석이 곧 진행됩니다.' : '등록되었습니다! AI 분석은 관리자 브리지가 켜지면 진행됩니다.');
         await loadProjects();
         location.hash = `#/p/${d.project.id}`;
       } catch (err) {
@@ -951,9 +1456,9 @@
     }
 
     app.innerHTML = `<div class="empty"><span class="spinner"></span> 관리자 정보 불러오는 중…</div>`;
-    let s;
+    let s, acc;
     try {
-      s = await api('/api/admin/status', { admin: true });
+      [s, acc] = await Promise.all([api('/api/admin/status', { admin: true }), api('/api/admin/access', { admin: true })]);
     } catch (e) {
       if (e instanceof ServerDownError) return;
       if (e.status === 401) return renderAdmin(app);
@@ -1014,6 +1519,7 @@
           <div class="inline"><code class="log" style="margin:0;flex:1">node bridge/bridge.js --server ${esc(server)} --token ••••</code><button class="btn sm" data-copy="${esc(tokenCmd)}">명령 복사</button></div>` : ''}
         </div>
       </section>
+      ${accessPanelHtml(acc)}
       <section class="card panel" style="margin-bottom:14px">
         <h3>대문 화면 구성</h3>
         <p class="small muted" style="margin:0 0 10px">프로젝트 목록 한 행에 몇 개씩 보일지 고릅니다. 1~2열은 랭킹이 오른쪽에, 3열 이상은 랭킹이 목록 위에 표시됩니다. (좁은 화면에서는 자동으로 열 수가 줄어듭니다)</p>
@@ -1098,7 +1604,7 @@
               return `<tr>
                 <td>${cohortLabel(p.cohortYear, p.cohortTerm)}</td>
                 <td>${esc(p.name)}</td>
-                <td><a href="#/p/${p.id}">${esc(p.title || p.repo)}</a></td>
+                <td><a href="#/p/${p.id}">${esc(p.title || p.repo)}</a>${p.pdf ? ` <a class="badge pdf-badge" href="#/pdf/${p.id}" title="${esc(p.pdf.name)}">PDF</a>` : ''}</td>
                 <td>${esc(p.field)}</td>
                 <td><span class="badge ${st.c}">${st.t}</span></td>
                 <td><div class="btns">
@@ -1109,9 +1615,13 @@
             }).join('') : `<tr><td colspan="6" class="muted">등록된 프로젝트가 없습니다.</td></tr>`}
           </tbody>
         </table></div>
-      </section>`;
+      </section>
+      ${logPanelHtml()}`;
+    state.adminDirty = false;
 
     const reload = async () => { await loadProjects(); renderAdmin(app); };
+    bindAccessPanel(acc, reload);
+    bindLogPanel();
     $('#admReload').onclick = reload;
     $('#admLogout').onclick = async () => {
       try { await api('/api/admin/logout', { method: 'POST', admin: true }); } catch {}
@@ -1243,13 +1753,14 @@
     // 분석 진행 중이면 자동 갱신
     if ((counts.pending || 0) + (counts.running || 0) > 0) {
       clearTimeout(state.adminTimer);
-      state.adminTimer = setTimeout(() => { if (route().path === 'admin' && $('#modal').hidden) reload(); }, 8000);
+      state.adminTimer = setTimeout(() => { if (route().path === 'admin' && $('#modal').hidden && !state.adminDirty) reload(); }, 8000);
     }
   }
 
   // ───────── 시작 ─────────
   $('#serverPill').onclick = openServerConfig;
   window.addEventListener('hashchange', () => {
+    state.cameFromApp = true;
     const r = route();
     if (r.path !== 'register') editing = null;
     if (r.path === 'p' && r.id && state.server !== 'down' && $('#app .rows, #app #listArea')) {

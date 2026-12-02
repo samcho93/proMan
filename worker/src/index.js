@@ -4,7 +4,7 @@ import { parseGithubUrl, collectRepoData, GithubError } from './github.js';
 import { buildPrompt, parseResult } from './prompt.js';
 import { hashPassword, verifyPassword, randomToken, safeEqual } from './crypto.js';
 
-const VERSION = '2.4.0';
+const VERSION = '2.5.0';
 const BRIDGE_ONLINE_MS = 45_000; // 브리지가 이 시간 안에 접속했으면 "연결됨"
 const BRIDGE_SEEN_WRITE_MS = 15_000; // 접속 시각 기록 간격 (D1 쓰기 절약)
 const LEASE_MS = 10 * 60_000; // 분석 작업 임대 시간 (브리지가 죽으면 다시 대기열로)
@@ -29,6 +29,14 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS cohorts (year INTEGER NOT NULL, term INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (year, term))`,
   `CREATE TABLE IF NOT EXISTS likes (project_id INTEGER NOT NULL, voter TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (project_id, voter))`,
   `CREATE INDEX IF NOT EXISTS idx_projects_queue ON projects(analysis_status, queued_at)`,
+  // PDF: R2 없이 D1에 1MB씩 base64로 나눠 저장 (upload_id 단위로 올린 뒤 done=1 로 교체)
+  `CREATE TABLE IF NOT EXISTS pdf_uploads (upload_id TEXT PRIMARY KEY, project_id INTEGER NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, chunks INTEGER NOT NULL, created_at INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)`,
+  `CREATE TABLE IF NOT EXISTS pdf_chunks (upload_id TEXT NOT NULL, seq INTEGER NOT NULL, project_id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (upload_id, seq))`,
+  `CREATE INDEX IF NOT EXISTS idx_pdf_project ON pdf_uploads(project_id, done)`,
+  // 접속 기록
+  `CREATE TABLE IF NOT EXISTS access_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, ip TEXT NOT NULL, country TEXT, kind TEXT NOT NULL, path TEXT, ua TEXT)`,
+  `CREATE INDEX IF NOT EXISTS idx_access_at ON access_log(at)`,
+  `CREATE INDEX IF NOT EXISTS idx_access_ip ON access_log(ip, kind, at)`,
 ];
 
 let ready = null;
@@ -70,7 +78,7 @@ const nowIso = () => new Date().toISOString();
 // ───────────────── 공통 ─────────────────
 const CORS = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Voter',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Voter, X-Access',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
   'Access-Control-Max-Age': '86400',
 };
@@ -148,6 +156,7 @@ function toProject(r, full = false) {
     topics,
     stars: r.stars,
     likes: r.likes || 0,
+    pdf: r.pdf_size ? { name: r.pdf_name, size: r.pdf_size } : null,
     aiOneliner: r.ai_oneliner,
     analysisStatus: r.analysis_status,
     analyzedAt: r.analyzed_at,
@@ -166,7 +175,10 @@ function toProject(r, full = false) {
   }
   return p;
 }
-const LIKES_COL = '(SELECT COUNT(*) FROM likes l WHERE l.project_id = projects.id) AS likes';
+const LIKES_COL =
+  '(SELECT COUNT(*) FROM likes l WHERE l.project_id = projects.id) AS likes, ' +
+  '(SELECT name FROM pdf_uploads u WHERE u.project_id = projects.id AND u.done = 1) AS pdf_name, ' +
+  '(SELECT size FROM pdf_uploads u WHERE u.project_id = projects.id AND u.done = 1) AS pdf_size';
 const LIST_COLS =
   LIKES_COL + ', id, cohort_year, cohort_term, name, url, url_type, owner, repo, pages_url, field, summary, title, repo_desc, language, topics, stars, ai_oneliner, analysis_status, analyzed_at, fetch_error, needs_fetch, created_at, updated_at';
 
@@ -312,7 +324,7 @@ async function authorizeProject(req, env, row, pw) {
 const routes = [];
 const route = (method, pattern, handler) => routes.push({ method, re: new RegExp(`^${pattern}$`), handler });
 
-route('GET', '/api/health', async (req, env) => {
+route('GET', '/api/health', async (req, env, _, ip) => {
   const b = await bridgeState(env);
   return json({
     ok: true,
@@ -320,10 +332,12 @@ route('GET', '/api/health', async (req, env) => {
     time: nowIso(),
     autoAnalyze: (await getSetting(env, 'auto_analyze', '1')) === '1',
     bridge: { online: b.online, claude: !!b.claudeAvailable, lastSeen: b.lastSeen },
+    access: await accessInfo(req, env, ip),
   });
 });
 
-route('GET', '/api/projects', async (req, env) => {
+route('GET', '/api/projects', async (req, env, _, ip, ctx) => {
+  ctx.waitUntil(logAccess(env, req, ip, 'visit', '/', 10 * 60_000));
   const { results } = await env.DB.prepare(`SELECT ${LIST_COLS} FROM projects ORDER BY id DESC`).all();
   const mine = await likedIds(env, req);
   return json({
@@ -412,8 +426,114 @@ route('DELETE', '/api/projects/(\\d+)', async (req, env, [idStr], ip) => {
   await env.DB.batch([
     env.DB.prepare('DELETE FROM projects WHERE id = ?').bind(id),
     env.DB.prepare('DELETE FROM likes WHERE project_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM pdf_chunks WHERE project_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM pdf_uploads WHERE project_id = ?').bind(id),
   ]);
   return json({ ok: true });
+});
+
+// ───────────────── PDF 자료 ─────────────────
+// Worker의 CPU 시간을 아끼려고 base64 변환은 브라우저가 하고, 서버는 1MB 조각을 그대로 저장·전달한다.
+const PDF_MAX = 20 * 1024 * 1024;
+const PDF_CHUNK = 1024 * 1024; // 조각 하나의 원본 크기
+const PDF_CHUNK_B64 = Math.ceil(PDF_CHUNK / 3) * 4;
+const UPLOAD_TTL = 6 * 3600_000;
+
+const currentPdf = (env, id) =>
+  env.DB.prepare('SELECT upload_id, name, size, chunks, created_at FROM pdf_uploads WHERE project_id = ? AND done = 1').bind(id).first();
+
+function pdfName(v) {
+  let n = String(v || '').replace(/[\\/:*?"<>|\x00-\x1f]/g, '_').trim().slice(0, 120);
+  if (!n) n = 'document.pdf';
+  if (!/\.pdf$/i.test(n)) n += '.pdf';
+  return n;
+}
+
+// 올리기 시작: 프로젝트 비밀번호(또는 관리자) 확인 → 업로드 ID 발급
+route('POST', '/api/projects/(\\d+)/pdf', async (req, env, [idStr], ip) => {
+  if (!rateLimit('pw:' + ip, 20, 10 * 60_000)) return fail(429, '시도가 너무 많습니다. 잠시 후 다시 시도하세요.');
+  const id = Number(idStr);
+  const r = await getRow(env, id);
+  if (!r) return fail(404, '프로젝트를 찾을 수 없습니다.');
+  const b = await body(req);
+  if (!(await authorizeProject(req, env, r, b.password))) return fail(403, '비밀번호가 일치하지 않습니다.');
+  const size = Number(b.size);
+  if (!Number.isInteger(size) || size < 5) return fail(400, 'PDF 파일이 비어 있습니다.');
+  if (size > PDF_MAX) return fail(413, `PDF는 ${PDF_MAX / 1024 / 1024}MB 이하만 올릴 수 있습니다.`);
+  const chunks = Math.ceil(size / PDF_CHUNK);
+  const uid = randomToken(16);
+  const old = Date.now() - UPLOAD_TTL;
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM pdf_chunks WHERE upload_id IN (SELECT upload_id FROM pdf_uploads WHERE done = 0 AND created_at < ?)').bind(old),
+    env.DB.prepare('DELETE FROM pdf_uploads WHERE done = 0 AND created_at < ?').bind(old),
+    env.DB.prepare('INSERT INTO pdf_uploads(upload_id, project_id, name, size, chunks, created_at, done) VALUES(?, ?, ?, ?, ?, ?, 0)')
+      .bind(uid, id, pdfName(b.name), size, chunks, Date.now()),
+  ]);
+  return json({ uploadId: uid, chunks, chunkSize: PDF_CHUNK });
+});
+
+// 조각 올리기 (본문 = base64 텍스트). 업로드 ID 자체가 권한 (128비트 무작위, 6시간 유효)
+route('PUT', '/api/pdf-uploads/([a-f0-9]{32})/(\\d+)', async (req, env, [uid, seqStr], ip) => {
+  if (!rateLimit('pdfup:' + ip, 300, 10 * 60_000)) return fail(429, '요청이 너무 많습니다. 잠시 후 다시 시도하세요.');
+  const u = await env.DB.prepare('SELECT project_id, chunks, created_at, done FROM pdf_uploads WHERE upload_id = ?').bind(uid).first();
+  if (!u || u.done || u.created_at < Date.now() - UPLOAD_TTL) return fail(404, '업로드가 만료되었습니다. 다시 올려 주세요.');
+  const seq = Number(seqStr);
+  if (seq >= u.chunks) return fail(400, '잘못된 조각 번호입니다.');
+  const data = await req.text();
+  if (!data || data.length > PDF_CHUNK_B64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return fail(400, '잘못된 파일 조각입니다.');
+  if (seq < u.chunks - 1 && data.length !== PDF_CHUNK_B64) return fail(400, '잘못된 파일 조각입니다.');
+  if (seq === 0 && !data.startsWith('JVBERi')) return fail(400, 'PDF 파일이 아닙니다. (.pdf 파일만 올릴 수 있습니다)');
+  await env.DB.prepare('INSERT OR REPLACE INTO pdf_chunks(upload_id, seq, project_id, data) VALUES(?, ?, ?, ?)').bind(uid, seq, u.project_id, data).run();
+  return json({ ok: true });
+});
+
+// 마무리: 모든 조각 확인 후 기존 PDF와 교체
+route('POST', '/api/pdf-uploads/([a-f0-9]{32})/finish', async (req, env, [uid]) => {
+  const u = await env.DB.prepare('SELECT project_id, size, chunks, done FROM pdf_uploads WHERE upload_id = ?').bind(uid).first();
+  if (!u || u.done) return fail(404, '업로드가 만료되었습니다. 다시 올려 주세요.');
+  const c = await env.DB.prepare(
+    `SELECT COUNT(*) AS n, SUM(length(data) * 3 / 4 - (CASE WHEN substr(data, -2) = '==' THEN 2 WHEN substr(data, -1) = '=' THEN 1 ELSE 0 END)) AS bytes
+     FROM pdf_chunks WHERE upload_id = ?`,
+  ).bind(uid).first();
+  if (c.n !== u.chunks || c.bytes !== u.size) return fail(400, '파일 조각이 모두 올라오지 않았습니다. 다시 올려 주세요.');
+  if (!(await env.DB.prepare('SELECT 1 FROM projects WHERE id = ?').bind(u.project_id).first())) return fail(404, '프로젝트를 찾을 수 없습니다.');
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM pdf_chunks WHERE project_id = ? AND upload_id IN (SELECT upload_id FROM pdf_uploads WHERE project_id = ? AND done = 1)').bind(u.project_id, u.project_id),
+    env.DB.prepare('DELETE FROM pdf_uploads WHERE project_id = ? AND done = 1').bind(u.project_id),
+    env.DB.prepare('UPDATE pdf_uploads SET done = 1 WHERE upload_id = ?').bind(uid),
+  ]);
+  const p = await currentPdf(env, u.project_id);
+  return json({ pdf: { name: p.name, size: p.size } });
+});
+
+route('DELETE', '/api/projects/(\\d+)/pdf', async (req, env, [idStr], ip) => {
+  if (!rateLimit('pw:' + ip, 20, 10 * 60_000)) return fail(429, '시도가 너무 많습니다. 잠시 후 다시 시도하세요.');
+  const id = Number(idStr);
+  const r = await getRow(env, id);
+  if (!r) return fail(404, '프로젝트를 찾을 수 없습니다.');
+  const b = await body(req);
+  if (!(await authorizeProject(req, env, r, b.password))) return fail(403, '비밀번호가 일치하지 않습니다.');
+  await env.DB.batch([
+    env.DB.prepare('DELETE FROM pdf_chunks WHERE project_id = ?').bind(id),
+    env.DB.prepare('DELETE FROM pdf_uploads WHERE project_id = ?').bind(id),
+  ]);
+  return json({ ok: true });
+});
+
+// 보기: 정보 → 조각을 차례로 받아 브라우저에서 합친다
+route('GET', '/api/projects/(\\d+)/pdf', async (req, env, [idStr], ip, ctx) => {
+  const id = Number(idStr);
+  const p = await currentPdf(env, id);
+  if (!p) return fail(404, '이 프로젝트에는 PDF가 없습니다.');
+  ctx.waitUntil(logAccess(env, req, ip, 'pdf', `/p/${id}`, 60_000));
+  return json({ pdf: { uploadId: p.upload_id, name: p.name, size: p.size, chunks: p.chunks, uploadedAt: new Date(p.created_at).toISOString() } });
+});
+
+route('GET', '/api/pdf/([a-f0-9]{32})/(\\d+)', async (req, env, [uid, seq]) => {
+  const r = await env.DB.prepare('SELECT c.data FROM pdf_chunks c JOIN pdf_uploads u ON u.upload_id = c.upload_id WHERE c.upload_id = ? AND c.seq = ? AND u.done = 1')
+    .bind(uid, Number(seq)).first();
+  if (!r) return fail(404, 'PDF 조각을 찾을 수 없습니다.');
+  return new Response(r.data, { headers: { 'Content-Type': 'text/plain; charset=us-ascii', 'Cache-Control': 'private, max-age=86400, immutable', ...CORS } });
 });
 
 route('POST', '/api/projects/(\\d+)/like', async (req, env, [idStr], ip) => {
@@ -443,11 +563,15 @@ route('POST', '/api/projects/(\\d+)/refresh', async (req, env, [idStr]) => {
 });
 
 // ───────────────── 관리자 ─────────────────
-route('POST', '/api/admin/login', async (req, env, _, ip) => {
+route('POST', '/api/admin/login', async (req, env, _, ip, ctx) => {
   if (!rateLimit('admin:' + ip, 10, 10 * 60_000)) return fail(429, '시도가 너무 많습니다. 10분 후 다시 시도하세요.');
   const b = await body(req);
   const stored = await getSetting(env, 'admin_pw');
-  if (!(await verifyPassword(String(b.password || ''), stored))) return fail(403, '관리자 비밀번호가 일치하지 않습니다.');
+  if (!(await verifyPassword(String(b.password || ''), stored))) {
+    ctx.waitUntil(logAccess(env, req, ip, 'admin-fail', '/admin'));
+    return fail(403, '관리자 비밀번호가 일치하지 않습니다.');
+  }
+  ctx.waitUntil(logAccess(env, req, ip, 'admin-login', '/admin'));
   const token = randomToken();
   await env.DB.batch([
     env.DB.prepare('DELETE FROM sessions WHERE expires < ?').bind(Date.now()),
@@ -713,19 +837,248 @@ route('POST', '/api/bridge/bye', async (req, env) => {
   return json({ ok: true });
 });
 
+// ───────────────── 접근 제한 · 접속 기록 ─────────────────
+// scope: off(제한 없음) | admin(관리자 페이지만) | site(사이트 전체)
+// 허용 IP 대역 안에서는 그대로 접속, 밖에서는 관리자가 정한 접근 코드를 입력하면 30일짜리 승인 토큰(X-Access)을 받는다.
+const ACCESS_DAYS = 30;
+const ACCESS_KEYS = ['access_scope', 'access_ranges', 'access_code', 'access_ver', 'access_secret'];
+let accessCache = null;
+
+async function accessConf(env, fresh = false) {
+  if (!fresh && accessCache && Date.now() - accessCache.at < 20_000) return accessCache;
+  const { results } = await env.DB.prepare(`SELECT key, value FROM settings WHERE key IN (${ACCESS_KEYS.map(() => '?').join(',')})`)
+    .bind(...ACCESS_KEYS)
+    .all();
+  const m = Object.fromEntries(results.map((r) => [r.key, r.value]));
+  const rangesText = m.access_ranges || '';
+  accessCache = {
+    at: Date.now(),
+    scope: ['admin', 'site'].includes(m.access_scope) ? m.access_scope : 'off',
+    rangesText,
+    ranges: parseRanges(rangesText).ranges,
+    codeHash: m.access_code || '',
+    ver: m.access_ver || '',
+    secret: m.access_secret || '',
+  };
+  return accessCache;
+}
+
+// IPv4 / IPv6 → { v, n(BigInt) }
+function ipToBig(ip) {
+  ip = String(ip || '').trim();
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) {
+    const p = ip.split('.').map(Number);
+    if (p.some((x) => x > 255)) return null;
+    return { v: 4, n: p.reduce((a, x) => (a << 8n) + BigInt(x), 0n) };
+  }
+  if (!ip.includes(':') || !/^[0-9a-fA-F:.]+$/.test(ip)) return null;
+  const m4 = ip.match(/^(.*:)(\d{1,3}(?:\.\d{1,3}){3})$/); // ::ffff:1.2.3.4
+  if (m4) {
+    const v4 = ipToBig(m4[2]);
+    if (!v4) return null;
+    const hi = (v4.n >> 16n).toString(16);
+    const lo = (v4.n & 0xffffn).toString(16);
+    return ipToBig(`${m4[1]}${hi}:${lo}`);
+  }
+  const halves = ip.split('::');
+  if (halves.length > 2) return null;
+  const head = halves[0] ? halves[0].split(':') : [];
+  const tail = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  let parts;
+  if (halves.length === 2) {
+    const fill = 8 - head.length - tail.length;
+    if (fill < 1) return null;
+    parts = [...head, ...Array(fill).fill('0'), ...tail];
+  } else parts = head;
+  if (parts.length !== 8 || parts.some((x) => !/^[0-9a-fA-F]{1,4}$/.test(x))) return null;
+  return { v: 6, n: parts.reduce((a, x) => (a << 16n) + BigInt(parseInt(x, 16)), 0n) };
+}
+
+// "203.0.113.0/24", "198.51.100.7", "2001:db8::/48" (한 줄 또는 쉼표로 구분, # 뒤는 메모)
+function parseRanges(text) {
+  const ranges = [];
+  const bad = [];
+  for (const raw of String(text || '').split(/[\n,]/)) {
+    const s = raw.replace(/#.*/, '').trim();
+    if (!s) continue;
+    const [addr, bits, extra] = s.split('/');
+    const a = ipToBig(addr);
+    const max = a && a.v === 4 ? 32 : 128;
+    const b = bits === undefined ? max : /^\d{1,3}$/.test(bits) ? Number(bits) : -1;
+    if (!a || extra !== undefined || b < 0 || b > max) {
+      bad.push(s);
+      continue;
+    }
+    const shift = BigInt(max - b);
+    ranges.push({ v: a.v, shift, net: a.n >> shift });
+  }
+  return { ranges, bad };
+}
+
+function inRanges(ip, ranges) {
+  const a = ipToBig(ip);
+  return !!a && ranges.some((r) => r.v === a.v && a.n >> r.shift === r.net);
+}
+
+async function hmacHex(secret, msg) {
+  const k = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const s = await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(msg));
+  return [...new Uint8Array(s)].map((x) => x.toString(16).padStart(2, '0')).join('');
+}
+async function makeAccessToken(conf) {
+  const exp = Date.now() + ACCESS_DAYS * 86_400_000;
+  return `${exp}.${await hmacHex(conf.secret, `${conf.ver}.${exp}`)}`;
+}
+async function validAccessToken(conf, t) {
+  if (!t || t.length > 200 || !conf.secret || !conf.codeHash) return false;
+  const [exp, sig] = t.split('.');
+  if (!/^\d{10,16}$/.test(exp || '') || Number(exp) < Date.now()) return false;
+  return safeEqual(sig || '', await hmacHex(conf.secret, `${conf.ver}.${exp}`));
+}
+
+// 접근 제한을 받지 않는 API: 상태 확인, 코드 입력, 브리지(토큰으로 따로 인증)
+function gateApplies(scope, path) {
+  if (scope === 'site') return !/^\/api\/(health|access(\/|$)|bridge\/)/.test(path);
+  if (scope === 'admin') return path.startsWith('/api/admin/');
+  return false;
+}
+async function accessAllowed(req, conf, ip) {
+  if (inRanges(ip, conf.ranges)) return 'inside';
+  if (await validAccessToken(conf, req.headers.get('X-Access'))) return 'code';
+  return null;
+}
+async function accessInfo(req, env, ip) {
+  const conf = await accessConf(env);
+  const how = conf.scope === 'off' ? 'open' : await accessAllowed(req, conf, ip);
+  return {
+    scope: conf.scope,
+    ip,
+    inside: inRanges(ip, conf.ranges),
+    unlocked: how === 'code',
+    locked: conf.scope === 'site' && !how, // 사이트 전체가 잠김
+    adminLocked: conf.scope !== 'off' && !how, // 관리자 페이지가 잠김
+    hasCode: !!conf.codeHash,
+    days: ACCESS_DAYS,
+  };
+}
+
+// 접속 기록 (dedupeMs 동안 같은 IP·종류는 한 번만 기록해 D1 쓰기를 아낀다)
+const logSeen = new Map();
+async function logAccess(env, req, ip, kind, path, dedupeMs = 0) {
+  try {
+    if (dedupeMs) {
+      const key = `${ip}|${kind}|${path}`;
+      const last = logSeen.get(key);
+      if (last && Date.now() - last < dedupeMs) return;
+      logSeen.set(key, Date.now());
+      if (logSeen.size > 5000) logSeen.clear();
+      const dup = await env.DB.prepare('SELECT 1 FROM access_log WHERE ip = ? AND kind = ? AND path IS ? AND at > ? LIMIT 1')
+        .bind(ip, kind, path || null, Date.now() - dedupeMs)
+        .first();
+      if (dup) return;
+    }
+    await env.DB.prepare('INSERT INTO access_log(at, ip, country, kind, path, ua) VALUES(?, ?, ?, ?, ?, ?)')
+      .bind(Date.now(), ip, (req.cf && req.cf.country) || null, kind, path ? String(path).slice(0, 200) : null, (req.headers.get('User-Agent') || '').slice(0, 300))
+      .run();
+  } catch (e) {
+    console.error('access log', e);
+  }
+}
+
+route('GET', '/api/access', async (req, env, _, ip) => json(await accessInfo(req, env, ip)));
+
+route('POST', '/api/access/unlock', async (req, env, _, ip, ctx) => {
+  if (!rateLimit('acc:' + ip, 10, 10 * 60_000)) return fail(429, '시도가 너무 많습니다. 10분 후 다시 시도하세요.');
+  const conf = await accessConf(env, true);
+  const b = await body(req);
+  if (!conf.codeHash || !(await verifyPassword(String(b.code || ''), conf.codeHash))) {
+    ctx.waitUntil(logAccess(env, req, ip, 'code-fail', '/access'));
+    return fail(403, '접근 코드가 일치하지 않습니다.');
+  }
+  ctx.waitUntil(logAccess(env, req, ip, 'code-ok', '/access'));
+  return json({ token: await makeAccessToken(conf), days: ACCESS_DAYS });
+});
+
+async function adminAccessView(req, env, ip) {
+  const conf = await accessConf(env, true);
+  return { scope: conf.scope, ranges: conf.rangesText, hasCode: !!conf.codeHash, ip, inside: inRanges(ip, conf.ranges), days: ACCESS_DAYS };
+}
+
+route('GET', '/api/admin/access', async (req, env, _, ip) => {
+  await requireAdmin(req, env);
+  return json(await adminAccessView(req, env, ip));
+});
+
+route('PUT', '/api/admin/access', async (req, env, _, ip) => {
+  await requireAdmin(req, env);
+  const b = await body(req);
+  const scope = ['off', 'admin', 'site'].includes(b.scope) ? b.scope : null;
+  if (!scope) return fail(400, '적용 범위를 고르세요.');
+  const rangesText = String(b.ranges ?? '').slice(0, 5000);
+  const { ranges, bad } = parseRanges(rangesText);
+  if (bad.length) return fail(400, `IP 대역 형식이 올바르지 않습니다: ${bad.slice(0, 3).join(', ')}`);
+  const code = typeof b.code === 'string' ? b.code : '';
+  if (code && (code.length < 4 || code.length > 64)) return fail(400, '접근 코드는 4~64자로 정하세요.');
+  const cur = await accessConf(env, true);
+  if (scope !== 'off' && !code && !cur.codeHash) return fail(400, '외부 접속용 접근 코드를 먼저 정하세요.');
+  if (scope !== 'off' && !ranges.length && !code && !cur.codeHash) return fail(400, '허용 IP 대역이나 접근 코드가 필요합니다.');
+  await setSetting(env, 'access_ranges', rangesText.trim());
+  if (code) await setSetting(env, 'access_code', await hashPassword(code));
+  if (!cur.secret) await setSetting(env, 'access_secret', randomToken(32));
+  if (code || b.resetTokens === true || !cur.ver) await setSetting(env, 'access_ver', randomToken(8)); // 기존 외부 승인 만료
+  await setSetting(env, 'access_scope', scope);
+  const conf = await accessConf(env, true);
+  // 관리자 본인이 허용 대역 밖이면, 저장과 동시에 이 브라우저용 승인 토큰을 준다 (스스로 잠기지 않도록)
+  const token = conf.scope !== 'off' && !inRanges(ip, conf.ranges) && conf.codeHash ? await makeAccessToken(conf) : null;
+  return json({ ...(await adminAccessView(req, env, ip)), token });
+});
+
+route('GET', '/api/admin/access-log', async (req, env) => {
+  await requireAdmin(req, env);
+  const q = new URL(req.url).searchParams;
+  const days = Math.min(Math.max(Number(q.get('days')) || 7, 1), 90);
+  const since = Date.now() - days * 86_400_000;
+  await env.DB.prepare('DELETE FROM access_log WHERE at < ?').bind(Date.now() - 90 * 86_400_000).run(); // 90일 보관
+  const conf = await accessConf(env);
+  const ipQ = (q.get('ip') || '').trim().slice(0, 64);
+  const { results: rows } = await env.DB.prepare(
+    `SELECT at, ip, country, kind, path, ua FROM access_log WHERE at >= ? ${ipQ ? 'AND ip = ?' : ''} ORDER BY at DESC LIMIT 500`,
+  ).bind(...(ipQ ? [since, ipQ] : [since])).all();
+  const { results: byIp } = await env.DB.prepare(
+    `SELECT ip, MAX(country) AS country, COUNT(*) AS n, MIN(at) AS first, MAX(at) AS last,
+       SUM(kind = 'visit') AS visits, SUM(kind = 'pdf') AS pdfs, SUM(kind = 'blocked') AS blocked,
+       SUM(kind IN ('code-ok', 'code-fail')) AS codes, SUM(kind IN ('admin-login', 'admin-fail')) AS admins
+     FROM access_log WHERE at >= ? GROUP BY ip ORDER BY last DESC LIMIT 300`,
+  ).bind(since).all();
+  const mark = (r) => ({ ...r, inside: inRanges(r.ip, conf.ranges) });
+  return json({ days, rows: rows.map(mark), byIp: byIp.map(mark) });
+});
+
+route('DELETE', '/api/admin/access-log', async (req, env) => {
+  await requireAdmin(req, env);
+  await env.DB.prepare('DELETE FROM access_log').run();
+  return json({ ok: true });
+});
+
+
 // ───────────────── 진입점 ─────────────────
 export default {
-  async fetch(req, env) {
+  async fetch(req, env, ctx) {
     const url = new URL(req.url);
     if (!url.pathname.startsWith('/api/')) return env.ASSETS.fetch(req);
     if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS });
     const ip = req.headers.get('CF-Connecting-IP') || 'local';
     try {
       await init(env);
+      const conf = await accessConf(env);
+      if (gateApplies(conf.scope, url.pathname) && !(await accessAllowed(req, conf, ip))) {
+        ctx.waitUntil(logAccess(env, req, ip, 'blocked', url.pathname, 10 * 60_000));
+        return json({ error: '외부에서 접속하셨습니다. 접근 코드를 입력하세요.', code: 'ACCESS_REQUIRED', scope: conf.scope }, 403);
+      }
       for (const r of routes) {
         if (r.method !== req.method) continue;
         const m = url.pathname.match(r.re);
-        if (m) return await r.handler(req, env, m.slice(1), ip);
+        if (m) return await r.handler(req, env, m.slice(1), ip, ctx);
       }
       return fail(404, '없는 API 입니다.');
     } catch (e) {
