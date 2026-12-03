@@ -69,6 +69,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   width: 32px; height: 32px; border-radius: 9px; flex: none;
   display: grid; place-items: center; font-weight: 800;
   background: var(--accent); color: var(--accent-ink);
+  font-size: 13px; letter-spacing: -0.06em; line-height: 1; white-space: nowrap;
 }
 .brand-text { display: flex; flex-direction: column; line-height: 1.2; min-width: 0; }
 .brand-text strong { font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
