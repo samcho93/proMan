@@ -407,22 +407,52 @@ textarea.input { resize: vertical; min-height: 96px; }
 .pdf-ico { font-size: 11px; font-weight: 800; color: #fff; background: #b42318; border-radius: 4px; padding: 2px 5px; }
 .pdf-cur-name { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 body.pdf-mode .footer { display: none; }
-.pdf-view { display: flex; flex-direction: column; gap: 12px; }
-.pdf-bar { position: sticky; top: 64px; z-index: 5; display: flex; align-items: center; gap: 10px 14px; flex-wrap: wrap; padding: 10px 14px; }
-.pdf-title { flex: 1; min-width: 160px; display: flex; flex-direction: column; }
+.pdf-view { display: flex; flex-direction: column; gap: 10px; }
+.pdf-view:fullscreen { background: var(--bg); padding: 10px; overflow: auto; }
+.pdf-view:fullscreen .pdf-bar { top: 0; }
+.pdf-bar { position: sticky; top: 64px; z-index: 5; display: flex; flex-direction: column; gap: 8px; padding: 8px 12px; }
+.pdf-row { display: flex; align-items: center; gap: 8px 12px; flex-wrap: wrap; }
+.pdf-title { flex: 1; min-width: 140px; display: flex; flex-direction: column; }
 .pdf-title strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.pdf-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.pdf-title .small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pdf-nav, .pdf-tools { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .pdf-tools a[aria-disabled="true"] { pointer-events: none; opacity: .5; }
-.pdf-zoom { min-width: 44px; text-align: center; color: var(--muted); }
-.pdf-pages { display: flex; flex-direction: column; align-items: center; gap: 14px; overflow-x: auto; padding-bottom: 20px; }
-.pdf-page { position: relative; flex: none; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.12), 0 4px 14px rgba(0,0,0,.08); border-radius: 2px; }
-.pdf-page canvas { display: block; border-radius: 2px; }
-.pdf-pno { position: absolute; right: 8px; bottom: 6px; font-size: 11px; color: #667; background: rgba(255,255,255,.85); padding: 1px 6px; border-radius: 8px; }
+.pg-box { display: inline-flex; align-items: center; gap: 4px; font-size: 13px; color: var(--muted); white-space: nowrap; }
+.pg-box .input { width: 52px; padding: 5px 6px; text-align: center; font-weight: 700; }
+.pdf-zoom { min-width: 58px; }
+.icon-btn { display: inline-flex; align-items: center; justify-content: center; }
+/* 판서 팔레트 */
+.ink-bar { display: flex; align-items: center; gap: 6px 10px; flex-wrap: wrap; padding-top: 8px; border-top: 1px solid var(--border); }
+.ink-group { display: flex; align-items: center; gap: 4px; }
+.ink-group + .ink-group { padding-left: 10px; border-left: 1px solid var(--border); }
+.ink-tool { display: inline-flex; align-items: center; gap: 5px; height: 34px; padding: 0 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; font-size: 13px; font-weight: 600; cursor: pointer; }
+.ink-tool:hover:not(:disabled) { background: var(--surface-2); }
+.ink-tool:disabled { opacity: .45; cursor: default; }
+.ink-tool.on { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.ink-color { width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--surface); background: var(--c); box-shadow: 0 0 0 1px var(--border); cursor: pointer; padding: 0; }
+.ink-color.on { box-shadow: 0 0 0 2px var(--accent); }
+.ink-size { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); cursor: pointer; padding: 0; }
+.ink-size i { display: block; border-radius: 50%; background: var(--text); }
+.ink-size.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+/* 페이지 */
+.pdf-stage { display: flex; justify-content: center; align-items: flex-start; overflow-x: auto; padding: 2px 0 16px; min-height: 260px; }
+.pdf-sheet { position: relative; flex: none; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.12), 0 4px 14px rgba(0,0,0,.08); }
+.pdf-sheet canvas { position: absolute; inset: 0; display: block; }
+.ink-layer { touch-action: none; }
+.pdf-stage[data-tool="hand"] .ink-layer { pointer-events: none; }
+.pdf-stage[data-tool="pen"] .ink-layer, .pdf-stage[data-tool="hl"] .ink-layer { cursor: crosshair; }
+.pdf-stage[data-tool="eraser"] .ink-layer { cursor: cell; }
 .pdf-frame { width: 100%; height: calc(100vh - 170px); border: 1px solid var(--border); border-radius: 10px; background: #fff; }
 @media (max-width: 640px) {
-  .pdf-bar { top: 56px; padding: 8px 10px; }
+  .pdf-bar { top: 56px; padding: 8px; }
+  .pdf-title { flex-basis: calc(100% - 80px); }
+  .pdf-nav { width: 100%; justify-content: space-between; }
   .pdf-tools { width: 100%; }
   .pdf-tools .btn.primary { margin-left: auto; }
+  .ink-tool span { display: none; }
+  .ink-tool { padding: 0 8px; }
+  .ink-group + .ink-group { padding-left: 6px; }
+  .ink-color { width: 24px; height: 24px; }
 }
 
 /* ── 관리자: 접근 제한 · 접속 기록 ── */

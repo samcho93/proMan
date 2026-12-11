@@ -336,46 +336,125 @@
   }
 
   // 별도 화면: #/pdf/:id
-  let pdfView = null; // { id, doc, scale, url, observer }
+  let pdfView = null;
   function closePdfView() {
     if (!pdfView) return;
-    if (pdfView.observer) pdfView.observer.disconnect();
-    if (pdfView.url) URL.revokeObjectURL(pdfView.url);
-    if (pdfView.doc) pdfView.doc.destroy();
-    window.removeEventListener('resize', pdfView.onResize);
+    const v = pdfView;
     pdfView = null;
+    if (v.task) try { v.task.cancel(); } catch {}
+    if (v.url) URL.revokeObjectURL(v.url);
+    if (v.doc) v.doc.destroy();
+    window.removeEventListener('resize', v.onResize);
+    document.removeEventListener('keydown', v.onKey);
+    document.removeEventListener('fullscreenchange', v.onResize);
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
     document.body.classList.remove('pdf-mode');
   }
 
+  // 판서 팔레트
+  const INK_COLORS = [['#111827', '검정'], ['#e11d48', '빨강'], ['#2563eb', '파랑'], ['#16a34a', '초록'], ['#f59e0b', '주황'], ['#ffffff', '흰색']];
+  const HL_COLORS = [['#fde047', '노랑'], ['#86efac', '연두'], ['#7dd3fc', '하늘'], ['#f9a8d4', '분홍']];
+  const INK_SIZES = [['s', '가늘게', 2], ['m', '보통', 4], ['l', '굵게', 8]];
+  const ICON = {
+    hand: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 11V6a2 2 0 0 0-4 0v5"/><path d="M14 10V4a2 2 0 0 0-4 0v6"/><path d="M10 10.5V6a2 2 0 0 0-4 0v8"/><path d="M18 8a2 2 0 1 1 4 0v6a8 8 0 0 1-8 8h-2c-2.8 0-4.5-.9-5.9-2.3l-3.6-3.6a2 2 0 0 1 2.8-2.8L7 15"/></svg>',
+    pen: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+    hl: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m9 11-6 6v3h9l3-3"/><path d="m22 12-4.6 4.6a2 2 0 0 1-2.8 0l-5.2-5.2a2 2 0 0 1 0-2.8L14 4"/></svg>',
+    eraser: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3a1 1 0 0 1 0-1.4l9.6-9.6a1 1 0 0 1 1.4 0l5.6 5.6a1 1 0 0 1 0 1.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>',
+    undo: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
+    trash: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>',
+    image: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg>',
+    full: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>',
+  };
+
+  // 별도 화면: #/pdf/:id  — 한 페이지씩 보기 + 판서
   async function renderPdf(app, id) {
     closePdfView();
-    const view = { id, scale: 0, onResize: null };
+    const view = {
+      id, page: 1, fit: true, scale: 1, task: null,
+      tool: 'hand', color: INK_COLORS[1][0], hlColor: HL_COLORS[0][0], size: 'm',
+      ink: {}, hist: {}, // 페이지별 선 / 되돌리기 기록 (좌표는 PDF 단위)
+    };
     pdfView = view;
     document.body.classList.add('pdf-mode');
     const p = state.projects.find((x) => x.id === id);
     const title = p ? p.title || p.repo || '프로젝트' : 'PDF';
     app.innerHTML = `
-      <div class="pdf-view">
+      <div class="pdf-view" id="pdfView">
         <div class="pdf-bar card">
-          <button class="btn sm" id="pdfBack">← 돌아가기</button>
-          <div class="pdf-title">
-            <strong>${esc(title)}</strong>
-            <span class="small muted" id="pdfInfo">${p ? `${esc(p.name)} · ${cohortLabel(p.cohortYear, p.cohortTerm)}` : ''}${p && p.pdf ? ` · ${esc(p.pdf.name)} (${fmtSize(p.pdf.size)})` : ''}</span>
+          <div class="pdf-row">
+            <button class="btn sm" id="pdfHome" title="프로젝트 목록으로">⌂ 홈</button>
+            <div class="pdf-title">
+              <strong>${esc(title)}</strong>
+              <span class="small muted" id="pdfInfo">${p ? `${esc(p.name)} · ${cohortLabel(p.cohortYear, p.cohortTerm)}` : ''}</span>
+            </div>
+            <div class="pdf-nav" role="group" aria-label="페이지 이동">
+              <button class="btn sm" id="pgFirst" title="처음 페이지 (Home)" aria-label="처음 페이지" disabled>⏮</button>
+              <button class="btn sm" id="pgPrev" title="이전 페이지 (←)" disabled>◀ 이전</button>
+              <span class="pg-box"><input class="input" id="pgNum" inputmode="numeric" value="1" aria-label="페이지 번호" disabled /> / <span id="pgTotal">-</span></span>
+              <button class="btn sm" id="pgNext" title="다음 페이지 (→, Space)" disabled>다음 ▶</button>
+              <button class="btn sm" id="pgLast" title="마지막 페이지 (End)" aria-label="마지막 페이지" disabled>⏭</button>
+            </div>
+            <div class="pdf-tools">
+              <button class="btn sm" id="pdfOut" aria-label="축소" title="축소" disabled>−</button>
+              <button class="btn sm pdf-zoom" id="pdfFit" title="한 페이지가 화면에 다 보이게" disabled>맞춤</button>
+              <button class="btn sm" id="pdfIn" aria-label="확대" title="확대" disabled>＋</button>
+              <button class="btn sm icon-btn" id="pdfFull" title="전체 화면 (F)" aria-label="전체 화면">${ICON.full}</button>
+              <a class="btn sm" id="pdfOpen" target="_blank" rel="noopener" aria-disabled="true">새 창</a>
+              <a class="btn sm primary" id="pdfDown" aria-disabled="true">다운로드</a>
+            </div>
           </div>
-          <div class="pdf-tools">
-            <button class="btn sm" id="pdfOut" aria-label="축소" title="축소" disabled>−</button>
-            <span class="pdf-zoom small" id="pdfZoom">맞춤</span>
-            <button class="btn sm" id="pdfIn" aria-label="확대" title="확대" disabled>＋</button>
-            <button class="btn sm" id="pdfFit" title="화면 폭에 맞추기" disabled>맞춤</button>
-            <a class="btn sm" id="pdfOpen" target="_blank" rel="noopener" aria-disabled="true">새 창</a>
-            <a class="btn sm primary" id="pdfDown" aria-disabled="true">다운로드</a>
+          <div class="ink-bar" role="toolbar" aria-label="판서 도구">
+            <div class="ink-group">
+              <button class="ink-tool on" data-tool="hand" title="보기 (판서 끄기, 밀어서 페이지 넘김)" aria-pressed="true">${ICON.hand}<span>보기</span></button>
+              <button class="ink-tool" data-tool="pen" title="펜 (P)" aria-pressed="false">${ICON.pen}<span>펜</span></button>
+              <button class="ink-tool" data-tool="hl" title="형광펜 (H)" aria-pressed="false">${ICON.hl}<span>형광펜</span></button>
+              <button class="ink-tool" data-tool="eraser" title="지우개 - 닿은 선을 지움 (E)" aria-pressed="false">${ICON.eraser}<span>지우개</span></button>
+            </div>
+            <div class="ink-group ink-colors" id="inkColors"></div>
+            <div class="ink-group">
+              ${INK_SIZES.map(([k, t, w]) => `<button class="ink-size ${k === view.size ? 'on' : ''}" data-size="${k}" title="${t}" aria-label="${t}"><i style="width:${w + 3}px;height:${w + 3}px"></i></button>`).join('')}
+            </div>
+            <div class="ink-group">
+              <button class="ink-tool" id="inkUndo" title="되돌리기 (Ctrl+Z)">${ICON.undo}<span>되돌리기</span></button>
+              <button class="ink-tool" id="inkClear" title="이 페이지 판서 모두 지우기">${ICON.trash}<span>지우기</span></button>
+              <button class="ink-tool" id="inkSave" title="이 페이지를 판서와 함께 그림(PNG)으로 저장">${ICON.image}<span>그림 저장</span></button>
+            </div>
           </div>
         </div>
-        <div class="pdf-pages" id="pdfPages"><div class="empty"><span class="spinner"></span> <span id="pdfProg">PDF 불러오는 중…</span></div></div>
+        <div class="pdf-stage" id="pdfStage"><div class="empty"><span class="spinner"></span> <span id="pdfProg">PDF 불러오는 중…</span></div></div>
       </div>`;
-    $('#pdfBack').onclick = () => {
-      if (history.length > 1 && state.cameFromApp) history.back();
-      else location.hash = p ? `#/p/${id}` : '#/';
+    $('#pdfHome').onclick = () => { location.hash = '#/'; };
+
+    // 팔레트 (PDF를 불러오는 동안에도 고를 수 있음)
+    const drawColors = () => {
+      const list = view.tool === 'hl' ? HL_COLORS : INK_COLORS;
+      const cur = view.tool === 'hl' ? view.hlColor : view.color;
+      $('#inkColors').innerHTML = list.map(([c, t]) => `<button class="ink-color ${c === cur ? 'on' : ''}" data-color="${c}" style="--c:${c}" title="${t}" aria-label="${t}" aria-pressed="${c === cur}"></button>`).join('');
+      $$('[data-color]').forEach((b) => (b.onclick = () => {
+        if (view.tool === 'hl') view.hlColor = b.dataset.color;
+        else view.color = b.dataset.color;
+        if (view.tool === 'hand' || view.tool === 'eraser') setTool('pen');
+        else drawColors();
+      }));
+    };
+    const setTool = (t) => {
+      view.tool = t;
+      $$('[data-tool]').forEach((b) => { const on = b.dataset.tool === t; b.classList.toggle('on', on); b.setAttribute('aria-pressed', String(on)); });
+      const stage = $('#pdfStage');
+      if (stage) stage.dataset.tool = t;
+      drawColors();
+    };
+    $$('[data-tool]').forEach((b) => (b.onclick = () => setTool(b.dataset.tool)));
+    $$('[data-size]').forEach((b) => (b.onclick = () => {
+      view.size = b.dataset.size;
+      $$('[data-size]').forEach((x) => x.classList.toggle('on', x === b));
+      if (view.tool === 'hand' || view.tool === 'eraser') setTool('pen');
+    }));
+    drawColors();
+    $('#pdfFull').onclick = () => {
+      const el = $('#pdfView');
+      if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+      else if (el.requestFullscreen) el.requestFullscreen().catch(() => toast('이 브라우저는 전체 화면을 지원하지 않습니다.', true));
     };
 
     let file;
@@ -386,8 +465,8 @@
       ]);
     } catch (e) {
       if (pdfView !== view) return;
-      if (e instanceof ServerDownError || e instanceof LockedError) return;
-      $('#pdfPages').innerHTML = `<div class="card empty">${esc(e.message)}<br><br><a class="btn" href="#/">목록으로</a></div>`;
+      if (e instanceof ServerDownError) return;
+      $('#pdfStage').innerHTML = `<div class="card empty">${esc(e.message)}<br><br><a class="btn" href="#/">목록으로</a></div>`;
       return;
     }
     if (pdfView !== view) return;
@@ -402,72 +481,271 @@
     down.download = meta.name;
     down.removeAttribute('aria-disabled');
 
-    const pages = $('#pdfPages');
+    const stage = $('#pdfStage');
     if (!window.pdfjsLib) {
-      // pdf.js를 못 불러오면 브라우저 기본 PDF 보기
-      pages.innerHTML = `<iframe class="pdf-frame" src="${view.url}" title="${esc(meta.name)}"></iframe>`;
+      // pdf.js를 못 불러오면 브라우저 기본 PDF 보기 (판서·페이지 버튼 없이)
+      $('.ink-bar').hidden = true;
+      stage.innerHTML = `<iframe class="pdf-frame" src="${view.url}" title="${esc(meta.name)}"></iframe>`;
       return;
     }
     try {
       view.doc = await window.pdfjsLib.getDocument({ data: bytes.slice() }).promise;
     } catch {
       if (pdfView !== view) return;
-      pages.innerHTML = `<div class="card empty">PDF를 열 수 없습니다. 파일이 손상되었을 수 있습니다.<br><br><a class="btn" href="${view.url}" download="${esc(meta.name)}">파일 내려받기</a></div>`;
+      stage.innerHTML = `<div class="card empty">PDF를 열 수 없습니다. 파일이 손상되었을 수 있습니다.<br><br><a class="btn" href="${view.url}" download="${esc(meta.name)}">파일 내려받기</a></div>`;
       return;
     }
     if (pdfView !== view) return;
-    const first = await view.doc.getPage(1);
-    const base = first.getViewport({ scale: 1 });
-    const fitScale = () => Math.min(2.5, Math.max(0.3, Math.min(pages.clientWidth - 2, 980) / base.width)); // 넓은 화면에서도 읽기 좋은 폭
-    view.fit = true;
-    view.scale = fitScale();
 
-    const draw = () => {
-      if (view.observer) view.observer.disconnect();
-      $('#pdfZoom').textContent = view.fit ? '맞춤' : `${Math.round(view.scale * 100)}%`;
-      pages.innerHTML = Array.from({ length: view.doc.numPages }, (_, i) =>
-        `<div class="pdf-page" data-page="${i + 1}" style="width:${Math.floor(base.width * view.scale)}px;height:${Math.floor(base.height * view.scale)}px"><span class="pdf-pno">${i + 1} / ${view.doc.numPages}</span></div>`).join('');
-      view.observer = new IntersectionObserver((ents) => {
-        ents.forEach((en) => {
-          if (!en.isIntersecting || en.target.dataset.done) return;
-          en.target.dataset.done = '1';
-          drawPage(en.target, Number(en.target.dataset.page));
-        });
-      }, { rootMargin: '600px 0px' });
-      $$('.pdf-page', pages).forEach((el) => view.observer.observe(el));
+    // 판서는 이 브라우저에만 저장 (파일이 바뀌면 따로 저장)
+    const INK_KEY = `proman.ink.${meta.uploadId}`;
+    try { view.ink = JSON.parse(lsGet(INK_KEY) || '{}') || {}; } catch { view.ink = {}; }
+    const saveInk = debounce(() => {
+      const keep = Object.fromEntries(Object.entries(view.ink).filter(([, s]) => s.length));
+      lsSet(INK_KEY, Object.keys(keep).length ? JSON.stringify(keep) : null);
+    }, 400);
+
+    const N = view.doc.numPages;
+    $('#pgTotal').textContent = N;
+    stage.dataset.tool = view.tool;
+    stage.innerHTML = `
+      <div class="pdf-sheet" id="pdfSheet">
+        <canvas id="pdfCanvas"></canvas>
+        <canvas id="inkCanvas" class="ink-layer"></canvas>
+      </div>`;
+    const sheet = $('#pdfSheet');
+    const pc = $('#pdfCanvas');
+    const ic = $('#inkCanvas');
+    const dpr = () => Math.min(window.devicePixelRatio || 1, 2);
+    let base = null; // 현재 페이지 크기 (scale 1)
+
+    const availH = () => {
+      const fs = document.fullscreenElement;
+      const top = stage.getBoundingClientRect().top + (fs ? fs.scrollTop : window.scrollY);
+      return Math.max(260, window.innerHeight - top - 14);
     };
-    const drawPage = async (el, n) => {
-      const scale = view.scale;
-      try {
-        const page = await view.doc.getPage(n);
-        if (pdfView !== view || scale !== view.scale) return;
-        const vp = page.getViewport({ scale });
-        el.style.width = `${Math.floor(vp.width)}px`;
-        el.style.height = `${Math.floor(vp.height)}px`;
-        const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        const c = document.createElement('canvas');
-        c.width = Math.floor(vp.width * dpr);
-        c.height = Math.floor(vp.height * dpr);
-        c.style.width = `${Math.floor(vp.width)}px`;
-        c.style.height = `${Math.floor(vp.height)}px`;
-        await page.render({ canvasContext: c.getContext('2d'), viewport: vp, transform: dpr !== 1 ? [dpr, 0, 0, dpr, 0, 0] : null }).promise;
-        if (pdfView !== view || scale !== view.scale) return;
-        el.prepend(c);
-      } catch {}
+    const fitScale = () => Math.max(0.2, Math.min((stage.clientWidth - 4) / base.width, availH() / base.height, 4));
+
+    const strokes = (n) => (view.ink[n] = view.ink[n] || []);
+    const hist = (n) => (view.hist[n] = view.hist[n] || []);
+    const SIZE = Object.fromEntries(INK_SIZES.map(([k, , w]) => [k, w]));
+
+    const drawStroke = (ctx, s) => {
+      if (!s.pts.length) return;
+      ctx.save();
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = s.color;
+      ctx.lineWidth = s.w;
+      if (s.tool === 'hl') { ctx.globalAlpha = 0.38; ctx.globalCompositeOperation = 'multiply'; }
+      ctx.beginPath();
+      ctx.moveTo(s.pts[0][0], s.pts[0][1]);
+      if (s.pts.length === 1) ctx.lineTo(s.pts[0][0] + 0.01, s.pts[0][1]);
+      for (let i = 1; i < s.pts.length - 1; i++) {
+        const [x0, y0] = s.pts[i];
+        const [x1, y1] = s.pts[i + 1];
+        ctx.quadraticCurveTo(x0, y0, (x0 + x1) / 2, (y0 + y1) / 2);
+      }
+      if (s.pts.length > 1) ctx.lineTo(...s.pts[s.pts.length - 1]);
+      ctx.stroke();
+      ctx.restore();
     };
+    const redrawInk = (extra) => {
+      const ctx = ic.getContext('2d');
+      ctx.setTransform(1, 0, 0, 1, 0, 0);
+      ctx.clearRect(0, 0, ic.width, ic.height);
+      const k = view.scale * dpr();
+      ctx.setTransform(k, 0, 0, k, 0, 0);
+      strokes(view.page).forEach((s) => drawStroke(ctx, s));
+      if (extra) drawStroke(ctx, extra);
+    };
+
+    const updateNav = () => {
+      $('#pgNum').value = view.page;
+      $('#pgFirst').disabled = $('#pgPrev').disabled = view.page <= 1;
+      $('#pgNext').disabled = $('#pgLast').disabled = view.page >= N;
+      $('#pdfFit').textContent = view.fit ? '맞춤' : `${Math.round(view.scale * 100)}%`;
+      $('#inkUndo').disabled = !hist(view.page).length;
+      $('#inkClear').disabled = !strokes(view.page).length;
+    };
+
+    let renderNo = 0;
+    const show = async (n) => {
+      n = Math.min(N, Math.max(1, n | 0));
+      const my = ++renderNo;
+      view.page = n;
+      updateNav();
+      let page;
+      try { page = await view.doc.getPage(n); } catch { return; }
+      if (pdfView !== view || my !== renderNo) return;
+      base = page.getViewport({ scale: 1 });
+      if (view.fit) view.scale = fitScale();
+      const vp = page.getViewport({ scale: view.scale });
+      const d = dpr();
+      const W = Math.floor(vp.width), H = Math.floor(vp.height);
+      // 그리는 동안 깜빡임을 줄이려고 임시 캔버스에 그린 뒤 옮긴다
+      const tmp = document.createElement('canvas');
+      tmp.width = Math.floor(vp.width * d);
+      tmp.height = Math.floor(vp.height * d);
+      if (view.task) try { view.task.cancel(); } catch {}
+      view.task = page.render({ canvasContext: tmp.getContext('2d'), viewport: vp, transform: d !== 1 ? [d, 0, 0, d, 0, 0] : null });
+      try { await view.task.promise; } catch { return; }
+      if (pdfView !== view || my !== renderNo) return;
+      pc.width = ic.width = tmp.width;
+      pc.height = ic.height = tmp.height;
+      pc.getContext('2d').drawImage(tmp, 0, 0);
+      [pc, ic].forEach((c) => { c.style.width = `${W}px`; c.style.height = `${H}px`; });
+      sheet.style.width = `${W}px`;
+      sheet.style.height = `${H}px`;
+      redrawInk();
+      updateNav();
+    };
+    const go = (n) => { if (n >= 1 && n <= N && n !== view.page) { show(n); stage.scrollLeft = 0; if (stage.getBoundingClientRect().top < 0) stage.scrollIntoView(); } };
+
+    $('#pgFirst').onclick = () => go(1);
+    $('#pgPrev').onclick = () => go(view.page - 1);
+    $('#pgNext').onclick = () => go(view.page + 1);
+    $('#pgLast').onclick = () => go(N);
+    const num = $('#pgNum');
+    num.disabled = false;
+    num.onchange = () => { const v = parseInt(num.value, 10); if (v >= 1 && v <= N) go(v); else num.value = view.page; };
+    num.onkeydown = (e) => { if (e.key === 'Enter') { num.blur(); num.onchange(); } };
+    num.onfocus = () => num.select();
     const zoom = (k) => {
+      if (!base) return;
       view.fit = k === 'fit';
-      view.scale = view.fit ? fitScale() : Math.min(4, Math.max(0.3, Math.round(view.scale * k * 100) / 100));
-      draw();
+      view.scale = view.fit ? fitScale() : Math.min(4, Math.max(0.2, Math.round(view.scale * k * 100) / 100));
+      show(view.page);
     };
     $('#pdfIn').onclick = () => zoom(1.25);
     $('#pdfOut').onclick = () => zoom(0.8);
     $('#pdfFit').onclick = () => zoom('fit');
     ['#pdfIn', '#pdfOut', '#pdfFit'].forEach((s) => ($(s).disabled = false));
+
+    // 판서
+    let cur = null; // 그리는 중인 선
+    const pos = (e) => {
+      const r = ic.getBoundingClientRect();
+      return [Math.round(((e.clientX - r.left) / view.scale) * 10) / 10, Math.round(((e.clientY - r.top) / view.scale) * 10) / 10];
+    };
+    const eraseAt = (pt) => {
+      const r = 8 / view.scale;
+      const list = strokes(view.page);
+      const hit = list.filter((s) => s.pts.some(([x, y]) => Math.hypot(x - pt[0], y - pt[1]) < r + s.w / 2));
+      if (!hit.length) return;
+      view.ink[view.page] = list.filter((s) => !hit.includes(s));
+      hist(view.page).push({ type: 'erase', strokes: hit });
+      redrawInk();
+      saveInk();
+      updateNav();
+    };
+    ic.addEventListener('pointerdown', (e) => {
+      if (view.tool === 'hand' || (e.pointerType === 'mouse' && e.button !== 0)) return;
+      e.preventDefault();
+      ic.setPointerCapture(e.pointerId);
+      const pt = pos(e);
+      if (view.tool === 'eraser') { cur = { erasing: true }; eraseAt(pt); return; }
+      const hl = view.tool === 'hl';
+      cur = { tool: view.tool, color: hl ? view.hlColor : view.color, w: Math.round(((SIZE[view.size] * (hl ? 4 : 1)) / view.scale) * 10) / 10, pts: [pt] };
+      redrawInk(cur);
+    });
+    ic.addEventListener('pointermove', (e) => {
+      if (!cur) return;
+      const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+      if (cur.erasing) { evs.forEach((ev) => eraseAt(pos(ev))); return; }
+      evs.forEach((ev) => {
+        const pt = pos(ev);
+        const last = cur.pts[cur.pts.length - 1];
+        if (Math.hypot(pt[0] - last[0], pt[1] - last[1]) * view.scale >= 1.5) cur.pts.push(pt);
+      });
+      redrawInk(cur);
+    });
+    const endStroke = () => {
+      if (!cur) return;
+      if (!cur.erasing) {
+        strokes(view.page).push(cur);
+        hist(view.page).push({ type: 'add', stroke: cur });
+        saveInk();
+      }
+      cur = null;
+      redrawInk();
+      updateNav();
+    };
+    ic.addEventListener('pointerup', endStroke);
+    ic.addEventListener('pointercancel', endStroke);
+
+    const undo = () => {
+      const a = hist(view.page).pop();
+      if (!a) return;
+      if (a.type === 'add') view.ink[view.page] = strokes(view.page).filter((s) => s !== a.stroke);
+      else view.ink[view.page] = [...strokes(view.page), ...a.strokes];
+      redrawInk();
+      saveInk();
+      updateNav();
+    };
+    $('#inkUndo').onclick = undo;
+    $('#inkClear').onclick = () => {
+      const list = strokes(view.page);
+      if (!list.length) return;
+      hist(view.page).push({ type: 'erase', strokes: list });
+      view.ink[view.page] = [];
+      redrawInk();
+      saveInk();
+      updateNav();
+      toast('이 페이지의 판서를 지웠습니다. 되돌리기로 살릴 수 있습니다.');
+    };
+    $('#inkSave').onclick = () => {
+      const c = document.createElement('canvas');
+      c.width = pc.width;
+      c.height = pc.height;
+      const ctx = c.getContext('2d');
+      ctx.drawImage(pc, 0, 0);
+      ctx.drawImage(ic, 0, 0);
+      c.toBlob((b) => {
+        if (!b) return toast('그림을 만들지 못했습니다.', true);
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(b);
+        a.download = `${meta.name.replace(/\.pdf$/i, '')}-${view.page}쪽.png`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+      }, 'image/png');
+    };
+
+    // 보기 모드에서는 옆으로 밀어서 페이지 넘김 (휴대폰·태블릿)
+    let sw = null;
+    stage.addEventListener('touchstart', (e) => { sw = view.tool === 'hand' && e.touches.length === 1 ? { x: e.touches[0].clientX, y: e.touches[0].clientY } : null; }, { passive: true });
+    stage.addEventListener('touchend', (e) => {
+      if (!sw) return;
+      const t = e.changedTouches[0];
+      const dx = t.clientX - sw.x, dy = t.clientY - sw.y;
+      sw = null;
+      if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy) * 1.5 && stage.scrollWidth <= stage.clientWidth + 2) go(view.page + (dx < 0 ? 1 : -1));
+    }, { passive: true });
+
+    view.onKey = (e) => {
+      if (pdfView !== view || !$('#modal').hidden) return;
+      if (e.target.closest && e.target.closest('input, textarea, select')) return;
+      const k = e.key;
+      if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      if (k === 'ArrowRight' || k === 'PageDown' || (k === ' ' && !e.shiftKey)) { e.preventDefault(); go(view.page + 1); }
+      else if (k === 'ArrowLeft' || k === 'PageUp' || (k === ' ' && e.shiftKey)) { e.preventDefault(); go(view.page - 1); }
+      else if (k === 'Home') { e.preventDefault(); go(1); }
+      else if (k === 'End') { e.preventDefault(); go(N); }
+      else if (k === 'p' || k === 'P') setTool('pen');
+      else if (k === 'h' || k === 'H') setTool('hl');
+      else if (k === 'e' || k === 'E') setTool('eraser');
+      else if (k === 'v' || k === 'V' || k === 'Escape') setTool('hand');
+      else if (k === 'f' || k === 'F') $('#pdfFull').click();
+    };
+    document.addEventListener('keydown', view.onKey);
     let rt;
-    view.onResize = () => { clearTimeout(rt); rt = setTimeout(() => { if (pdfView === view && view.fit && Math.abs(fitScale() - view.scale) > 0.02) zoom('fit'); }, 200); };
+    view.onResize = () => { clearTimeout(rt); rt = setTimeout(() => { if (pdfView === view && view.fit && base) zoom('fit'); }, 150); };
     window.addEventListener('resize', view.onResize);
-    draw();
+    document.addEventListener('fullscreenchange', view.onResize);
+    await show(1);
   }
 
   // ───────── 관리자: 접근 제한 · 접속 기록 ─────────
