@@ -442,6 +442,12 @@ body.pdf-mode .footer { display: none; }
 .pdf-stage[data-tool="hand"] .ink-layer { pointer-events: none; }
 .pdf-stage[data-tool="pen"] .ink-layer, .pdf-stage[data-tool="hl"] .ink-layer { cursor: crosshair; }
 .pdf-stage[data-tool="eraser"] .ink-layer { cursor: cell; }
+.pdf-stage[data-tool="zoom"] .ink-layer { cursor: zoom-in; }
+.zoom-sel { position: absolute; border: 2px dashed var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); pointer-events: none; }
+.zoom-layer { position: fixed; inset: 0; z-index: 60; display: flex; flex-direction: column; background: rgba(15, 17, 23, .86); cursor: zoom-out; }
+.zoom-top { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 10px 14px; color: #fff; cursor: default; }
+.zoom-body { flex: 1; min-height: 0; display: grid; place-items: center; padding: 0 12px 12px; color: #fff; }
+.zoom-body canvas { display: block; max-width: 100%; max-height: 100%; background: #fff; box-shadow: 0 10px 40px rgba(0,0,0,.45); border-radius: 4px; }
 .pdf-frame { width: 100%; height: calc(100vh - 170px); border: 1px solid var(--border); border-radius: 10px; background: #fff; }
 @media (max-width: 640px) {
   .pdf-bar { top: 56px; padding: 8px; }

@@ -363,6 +363,7 @@
     undo: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11"/></svg>',
     trash: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="M19 6l-1 14H6L5 6"/></svg>',
     image: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.1-3.1a2 2 0 0 0-2.8 0L6 21"/></svg>',
+    zoom: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/><path d="M11 8v6"/><path d="M8 11h6"/></svg>',
     full: '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M8 3H5a2 2 0 0 0-2 2v3"/><path d="M21 8V5a2 2 0 0 0-2-2h-3"/><path d="M3 16v3a2 2 0 0 0 2 2h3"/><path d="M16 21h3a2 2 0 0 0 2-2v-3"/></svg>',
   };
 
@@ -409,6 +410,7 @@
               <button class="ink-tool" data-tool="pen" title="펜 (P)" aria-pressed="false">${ICON.pen}<span>펜</span></button>
               <button class="ink-tool" data-tool="hl" title="형광펜 (H)" aria-pressed="false">${ICON.hl}<span>형광펜</span></button>
               <button class="ink-tool" data-tool="eraser" title="지우개 - 닿은 선을 지움 (E)" aria-pressed="false">${ICON.eraser}<span>지우개</span></button>
+              <button class="ink-tool" data-tool="zoom" title="부분 확대 - 확대할 곳을 끌어서 고르거나 눌러서 확대 (Z)" aria-pressed="false">${ICON.zoom}<span>부분확대</span></button>
             </div>
             <div class="ink-group ink-colors" id="inkColors"></div>
             <div class="ink-group">
@@ -433,7 +435,7 @@
       $$('[data-color]').forEach((b) => (b.onclick = () => {
         if (view.tool === 'hl') view.hlColor = b.dataset.color;
         else view.color = b.dataset.color;
-        if (view.tool === 'hand' || view.tool === 'eraser') setTool('pen');
+        if (view.tool === 'hand' || view.tool === 'eraser' || view.tool === 'zoom') setTool('pen');
         else drawColors();
       }));
     };
@@ -448,7 +450,7 @@
     $$('[data-size]').forEach((b) => (b.onclick = () => {
       view.size = b.dataset.size;
       $$('[data-size]').forEach((x) => x.classList.toggle('on', x === b));
-      if (view.tool === 'hand' || view.tool === 'eraser') setTool('pen');
+      if (view.tool === 'hand' || view.tool === 'eraser' || view.tool === 'zoom') setTool('pen');
     }));
     drawColors();
     $('#pdfFull').onclick = () => {
@@ -600,7 +602,7 @@
       redrawInk();
       updateNav();
     };
-    const go = (n) => { if (n >= 1 && n <= N && n !== view.page) { show(n); stage.scrollLeft = 0; if (stage.getBoundingClientRect().top < 0) stage.scrollIntoView(); } };
+    const go = (n) => { if (view.zoomOpen) closeZoom(); if (n >= 1 && n <= N && n !== view.page) { show(n); stage.scrollLeft = 0; if (stage.getBoundingClientRect().top < 0) stage.scrollIntoView(); } };
 
     $('#pgFirst').onclick = () => go(1);
     $('#pgPrev').onclick = () => go(view.page - 1);
@@ -644,6 +646,13 @@
       e.preventDefault();
       ic.setPointerCapture(e.pointerId);
       const pt = pos(e);
+      if (view.tool === 'zoom') {
+        const sel = document.createElement('div');
+        sel.className = 'zoom-sel';
+        sheet.appendChild(sel);
+        cur = { zoom: true, a: pt, b: pt, sel };
+        return;
+      }
       if (view.tool === 'eraser') { cur = { erasing: true }; eraseAt(pt); return; }
       const hl = view.tool === 'hl';
       cur = { tool: view.tool, color: hl ? view.hlColor : view.color, w: Math.round(((SIZE[view.size] * (hl ? 4 : 1)) / view.scale) * 10) / 10, pts: [pt] };
@@ -651,6 +660,12 @@
     });
     ic.addEventListener('pointermove', (e) => {
       if (!cur) return;
+      if (cur.zoom) {
+        cur.b = pos(e);
+        const [x, y, w, h] = zoomRect(cur.a, cur.b);
+        Object.assign(cur.sel.style, { left: `${x * view.scale}px`, top: `${y * view.scale}px`, width: `${w * view.scale}px`, height: `${h * view.scale}px` });
+        return;
+      }
       const evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
       if (cur.erasing) { evs.forEach((ev) => eraseAt(pos(ev))); return; }
       evs.forEach((ev) => {
@@ -662,6 +677,21 @@
     });
     const endStroke = () => {
       if (!cur) return;
+      if (cur.zoom) {
+        const z = cur;
+        cur = null;
+        z.sel.remove();
+        let [x, y, w, h] = zoomRect(z.a, z.b);
+        if (w * view.scale < 16 || h * view.scale < 16) {
+          // 누르기만 하면 그 지점을 중심으로 3배 확대
+          w = base.width / 3;
+          h = base.height / 3;
+          x = Math.min(Math.max(0, z.a[0] - w / 2), base.width - w);
+          y = Math.min(Math.max(0, z.a[1] - h / 2), base.height - h);
+        }
+        openZoom(x, y, w, h);
+        return;
+      }
       if (!cur.erasing) {
         strokes(view.page).push(cur);
         hist(view.page).push({ type: 'add', stroke: cur });
@@ -673,6 +703,59 @@
     };
     ic.addEventListener('pointerup', endStroke);
     ic.addEventListener('pointercancel', endStroke);
+
+    // 부분 확대: 고른 영역만 높은 해상도로 다시 그려 화면 가득 보여 준다 (판서 포함)
+    const zoomRect = (a, b) => {
+      const x = Math.max(0, Math.min(a[0], b[0]));
+      const y = Math.max(0, Math.min(a[1], b[1]));
+      return [x, y, Math.min(base.width, Math.max(a[0], b[0])) - x, Math.min(base.height, Math.max(a[1], b[1])) - y];
+    };
+    const closeZoom = () => {
+      const z = $('#zoomLayer');
+      if (z) z.remove();
+      view.zoomOpen = false;
+    };
+    const openZoom = async (x, y, w, h) => {
+      closeZoom();
+      view.zoomOpen = true;
+      const host = $('#pdfView');
+      host.insertAdjacentHTML('beforeend', `
+        <div class="zoom-layer" id="zoomLayer" role="dialog" aria-label="부분 확대">
+          <div class="zoom-top">
+            <span class="small">부분 확대 · ${view.page}쪽</span>
+            <button class="btn sm" id="zoomClose">✕ 닫기 <span class="muted small">(Esc)</span></button>
+          </div>
+          <div class="zoom-body" id="zoomBody"><span class="spinner"></span></div>
+        </div>`);
+      const layer = $('#zoomLayer');
+      $('#zoomClose').onclick = closeZoom;
+      layer.addEventListener('click', (e) => { if (!e.target.closest('.zoom-top')) closeZoom(); });
+      const body = $('#zoomBody');
+      const s = Math.min(12, Math.max(0.5, Math.min((body.clientWidth - 8) / w, (body.clientHeight - 8) / h)));
+      const d = dpr();
+      try {
+        const page = await view.doc.getPage(view.page);
+        if (!view.zoomOpen || !$('#zoomLayer')) return;
+        const vp = page.getViewport({ scale: s, offsetX: -x * s, offsetY: -y * s });
+        const c = document.createElement('canvas');
+        c.width = Math.max(1, Math.floor(w * s * d));
+        c.height = Math.max(1, Math.floor(h * s * d));
+        c.style.width = `${Math.floor(w * s)}px`;
+        c.style.height = `${Math.floor(h * s)}px`;
+        const ctx = c.getContext('2d');
+        ctx.fillStyle = '#fff';
+        ctx.fillRect(0, 0, c.width, c.height);
+        await page.render({ canvasContext: ctx, viewport: vp, transform: d !== 1 ? [d, 0, 0, d, 0, 0] : null }).promise;
+        if (!view.zoomOpen || !$('#zoomLayer')) return;
+        const k = s * d;
+        ctx.setTransform(k, 0, 0, k, -x * k, -y * k);
+        strokes(view.page).forEach((st) => drawStroke(ctx, st));
+        body.innerHTML = '';
+        body.appendChild(c);
+      } catch {
+        if ($('#zoomBody')) $('#zoomBody').innerHTML = '<span class="small">확대하지 못했습니다.</span>';
+      }
+    };
 
     const undo = () => {
       const a = hist(view.page).pop();
@@ -728,6 +811,7 @@
       if (pdfView !== view || !$('#modal').hidden) return;
       if (e.target.closest && e.target.closest('input, textarea, select')) return;
       const k = e.key;
+      if (view.zoomOpen && k === 'Escape') { e.preventDefault(); closeZoom(); return; }
       if ((e.ctrlKey || e.metaKey) && k.toLowerCase() === 'z') { e.preventDefault(); undo(); return; }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       if (k === 'ArrowRight' || k === 'PageDown' || (k === ' ' && !e.shiftKey)) { e.preventDefault(); go(view.page + 1); }
@@ -737,6 +821,7 @@
       else if (k === 'p' || k === 'P') setTool('pen');
       else if (k === 'h' || k === 'H') setTool('hl');
       else if (k === 'e' || k === 'E') setTool('eraser');
+      else if ((k === 'z' || k === 'Z') && !e.shiftKey) setTool('zoom');
       else if (k === 'v' || k === 'V' || k === 'Escape') setTool('hand');
       else if (k === 'f' || k === 'F') $('#pdfFull').click();
     };
