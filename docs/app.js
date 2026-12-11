@@ -514,7 +514,9 @@
       <div class="pdf-sheet" id="pdfSheet">
         <canvas id="pdfCanvas"></canvas>
         <canvas id="inkCanvas" class="ink-layer"></canvas>
-      </div>`;
+      </div>
+      <button class="edge-nav prev" id="edgePrev" aria-label="이전 페이지" title="이전 페이지"><span aria-hidden="true">‹</span></button>
+      <button class="edge-nav next" id="edgeNext" aria-label="다음 페이지" title="다음 페이지"><span aria-hidden="true">›</span></button>`;
     const sheet = $('#pdfSheet');
     const pc = $('#pdfCanvas');
     const ic = $('#inkCanvas');
@@ -564,8 +566,8 @@
 
     const updateNav = () => {
       $('#pgNum').value = view.page;
-      $('#pgFirst').disabled = $('#pgPrev').disabled = view.page <= 1;
-      $('#pgNext').disabled = $('#pgLast').disabled = view.page >= N;
+      $('#pgNext').disabled = $('#pgLast').disabled = $('#edgeNext').disabled = view.page >= N;
+      $('#pgFirst').disabled = $('#pgPrev').disabled = $('#edgePrev').disabled = view.page <= 1;
       $('#pdfFit').textContent = view.fit ? '맞춤' : `${Math.round(view.scale * 100)}%`;
       $('#inkUndo').disabled = !hist(view.page).length;
       $('#inkClear').disabled = !strokes(view.page).length;
@@ -608,6 +610,9 @@
     $('#pgPrev').onclick = () => go(view.page - 1);
     $('#pgNext').onclick = () => go(view.page + 1);
     $('#pgLast').onclick = () => go(N);
+    // 화면 오른쪽 끝을 누르면 다음, 왼쪽 끝은 이전 (보기 상태에서)
+    $('#edgeNext').onclick = () => go(view.page + 1);
+    $('#edgePrev').onclick = () => go(view.page - 1);
     const num = $('#pgNum');
     num.disabled = false;
     num.onchange = () => { const v = parseInt(num.value, 10); if (v >= 1 && v <= N) go(v); else num.value = view.page; };

@@ -435,7 +435,18 @@ body.pdf-mode .footer { display: none; }
 .ink-size i { display: block; border-radius: 50%; background: var(--text); }
 .ink-size.on { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 /* 페이지 */
-.pdf-stage { display: flex; justify-content: center; align-items: flex-start; overflow-x: auto; padding: 2px 0 16px; min-height: 260px; }
+.pdf-stage { position: relative; display: flex; justify-content: center; align-items: flex-start; overflow-x: auto; padding: 2px 0 16px; min-height: 260px; }
+/* 좌우 끝 클릭으로 페이지 넘김 (보기 상태에서만) */
+.edge-nav { position: fixed; top: 0; bottom: 0; width: max(64px, 12vw); z-index: 4; /* 화면 좌우 끝 (상단 메뉴·도구 막대 아래) */ display: flex; align-items: center; border: 0; padding: 0 10px; background: transparent; color: var(--accent); cursor: pointer; opacity: 0; transition: opacity .15s, background .15s; }
+.edge-nav.prev { left: 0; justify-content: flex-start; }
+.edge-nav.next { right: 0; justify-content: flex-end; }
+.edge-nav span { display: grid; place-items: center; width: 44px; height: 44px; border-radius: 50%; background: var(--surface); box-shadow: 0 2px 10px rgba(0,0,0,.18); font-size: 30px; line-height: 1; padding-bottom: 4px; }
+.edge-nav.prev:hover { background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 12%, transparent), transparent); opacity: 1; }
+.edge-nav.next:hover { background: linear-gradient(270deg, color-mix(in srgb, var(--accent) 12%, transparent), transparent); opacity: 1; }
+.edge-nav:focus-visible { opacity: 1; outline: 2px solid var(--accent); outline-offset: -2px; }
+.edge-nav:disabled { display: none; }
+.pdf-stage:not([data-tool="hand"]) .edge-nav { display: none; }
+@media (hover: none) { .edge-nav:active { opacity: 1; } }
 .pdf-sheet { position: relative; flex: none; background: #fff; box-shadow: 0 1px 3px rgba(0,0,0,.12), 0 4px 14px rgba(0,0,0,.08); }
 .pdf-sheet canvas { position: absolute; inset: 0; display: block; }
 .ink-layer { touch-action: none; }
