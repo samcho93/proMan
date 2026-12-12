@@ -1,10 +1,10 @@
 // AI응용SW과 프로젝트 갤러리 - Cloudflare Worker API (D1 저장소)
 // 분석은 관리자 PC에서 실행되는 "Claude 브리지"(bridge/bridge.js)가 작업을 받아가 처리한다.
 import { parseGithubUrl, collectRepoData, GithubError } from './github.js';
-import { buildPrompt, parseResult } from './prompt.js';
+import { buildPrompt, parseResult, termLabel } from './prompt.js';
 import { hashPassword, verifyPassword, randomToken, safeEqual } from './crypto.js';
 
-const VERSION = '2.5.0';
+const VERSION = '2.7.0';
 const BRIDGE_ONLINE_MS = 45_000; // 브리지가 이 시간 안에 접속했으면 "연결됨"
 const BRIDGE_SEEN_WRITE_MS = 15_000; // 접속 시각 기록 간격 (D1 쓰기 절약)
 const LEASE_MS = 10 * 60_000; // 분석 작업 임대 시간 (브리지가 죽으면 다시 대기열로)
@@ -233,6 +233,21 @@ async function listCohorts(env) {
   return results;
 }
 
+// ───────── 사이트 정보 (같은 코드로 과정마다 따로 운영) ─────────
+// 기본값은 wrangler 설정의 [vars] (SITE_TITLE, SITE_ORG, COURSE_NAME, TERM_STYLE), 이름은 관리자 페이지에서 바꿀 수 있다.
+const termStyle = (env) => (env.TERM_STYLE === 'half' ? 'half' : 'term');
+async function siteInfo(env) {
+  const { results } = await env.DB.prepare("SELECT key, value FROM settings WHERE key IN ('site_title', 'site_org', 'site_course')").all();
+  const m = Object.fromEntries(results.map((r) => [r.key, r.value]));
+  const pick = (k, envKey, def) => (m[k] != null ? m[k] : env[envKey] != null ? env[envKey] : def);
+  return {
+    title: pick('site_title', 'SITE_TITLE', 'AI응용SW과 프로젝트 갤러리') || '프로젝트 갤러리',
+    org: pick('site_org', 'SITE_ORG', '분당융합기술교육원'),
+    course: pick('site_course', 'COURSE_NAME', 'AI응용소프트웨어과'),
+    termStyle: termStyle(env),
+  };
+}
+
 // 대문 화면 한 행당 프로젝트 열 개수 (1~4, 기본 2)
 async function listColumns(env) {
   const n = Number(await getSetting(env, 'list_columns', '2'));
@@ -333,8 +348,15 @@ route('GET', '/api/health', async (req, env, _, ip) => {
     autoAnalyze: (await getSetting(env, 'auto_analyze', '1')) === '1',
     bridge: { online: b.online, claude: !!b.claudeAvailable, lastSeen: b.lastSeen },
     access: await accessInfo(req, env, ip),
+    site: await siteInfo(env),
   });
 });
+
+// 화면 이름·기수 표기 (index.html이 먼저 불러감)
+route('GET', '/api/site.js', async (req, env) =>
+  new Response(`window.PROMAN_SITE = ${JSON.stringify(await siteInfo(env)).replace(/</g, '\\u003c')};\n`, {
+    headers: { 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-store', ...CORS },
+  }));
 
 route('GET', '/api/projects', async (req, env, _, ip, ctx) => {
   ctx.waitUntil(logAccess(env, req, ip, 'visit', '/', 10 * 60_000));
@@ -605,6 +627,7 @@ route('GET', '/api/admin/status', async (req, env) => {
       autoAnalyze: (await getSetting(env, 'auto_analyze', '1')) === '1',
       claudeModel: (await getSetting(env, 'claude_model', '')) || '',
       listColumns: await listColumns(env),
+      site: await siteInfo(env),
     },
     isDefaultPassword: await verifyPassword('1234', await getSetting(env, 'admin_pw')),
     githubToken: !!env.GITHUB_TOKEN,
@@ -632,6 +655,16 @@ route('PUT', '/api/admin/settings', async (req, env) => {
   await requireAdmin(req, env);
   const b = await body(req);
   if (typeof b.autoAnalyze === 'boolean') await setSetting(env, 'auto_analyze', b.autoAnalyze ? '1' : '0');
+  if (b.site && typeof b.site === 'object') {
+    const t = typeof b.site.title === 'string' ? b.site.title.trim() : null;
+    const o = typeof b.site.org === 'string' ? b.site.org.trim() : null;
+    const c = typeof b.site.course === 'string' ? b.site.course.trim() : null;
+    if (t !== null && (!t || t.length > 40)) return fail(400, '사이트 이름은 1~40자로 입력하세요.');
+    if ((o && o.length > 40) || (c && c.length > 40)) return fail(400, '기관·과정 이름은 40자 이내로 입력하세요.');
+    if (t !== null) await setSetting(env, 'site_title', t);
+    if (o !== null) await setSetting(env, 'site_org', o);
+    if (c !== null) await setSetting(env, 'site_course', c);
+  }
   if (b.listColumns !== undefined) {
     const n = Number(b.listColumns);
     if (!Number.isInteger(n) || n < 1 || n > 4) return fail(400, '열 개수는 1~4 중에서 고르세요.');
@@ -653,8 +686,9 @@ route('POST', '/api/admin/cohorts', async (req, env) => {
   const year = Number(b.year);
   const term = Number(b.term);
   if (!Number.isInteger(year) || year < 2000 || year > 2100) return fail(400, '년도를 2000~2100 사이로 입력하세요.');
-  if (!Number.isInteger(term) || term < 1 || term > 9) return fail(400, '기수는 1~9 사이로 입력하세요.');
-  if (await cohortExists(env, year, term)) return fail(409, '이미 있는 기수입니다.');
+  const half = termStyle(env) === 'half';
+  if (!Number.isInteger(term) || term < 1 || term > (half ? 2 : 9)) return fail(400, half ? '상반기 또는 하반기를 고르세요.' : '기수는 1~9 사이로 입력하세요.');
+  if (await cohortExists(env, year, term)) return fail(409, `이미 있는 기수입니다. (${termLabel(year, term, termStyle(env))})`);
   await env.DB.prepare('INSERT INTO cohorts(year, term, created_at) VALUES(?, ?, ?)').bind(year, term, nowIso()).run();
   return json({ cohorts: await listCohorts(env) }, 201);
 });
@@ -763,7 +797,7 @@ route('POST', '/api/bridge/claim', async (req, env) => {
       .run();
     if (upd.meta.changes) {
       return json({
-        job: { type: 'analyze', id: row.id, url: row.url, needsFetch: !!row.needs_fetch, model, prompt: row.needs_fetch ? null : buildPrompt(row) },
+        job: { type: 'analyze', id: row.id, url: row.url, needsFetch: !!row.needs_fetch, model, prompt: row.needs_fetch ? null : buildPrompt(row, await siteInfo(env)) },
       });
     }
   }
@@ -790,7 +824,7 @@ route('POST', '/api/bridge/repo-data', async (req, env) => {
     d.needsFetch = 0;
     await applyRepoData(env, id, d);
   }
-  return json({ prompt: buildPrompt(await getRow(env, id)) });
+  return json({ prompt: buildPrompt(await getRow(env, id), await siteInfo(env)) });
 });
 
 route('POST', '/api/bridge/result', async (req, env) => {
@@ -938,7 +972,7 @@ async function validAccessToken(conf, t) {
 
 // 접근 제한을 받지 않는 API: 상태 확인, 코드 입력, 브리지(토큰으로 따로 인증)
 function gateApplies(scope, path) {
-  if (scope === 'site') return !/^\/api\/(health|access(\/|$)|bridge\/)/.test(path);
+  if (scope === 'site') return !/^\/api\/(health|site\.js$|access(\/|$)|bridge\/)/.test(path);
   if (scope === 'admin') return path.startsWith('/api/admin/');
   return false;
 }

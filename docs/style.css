@@ -489,3 +489,7 @@ body.pdf-mode .footer { display: none; }
 @media (max-width: 640px) {
   .scope-pick { grid-template-columns: 1fr; }
 }
+
+/* 관리자: 사이트 정보 */
+.site-grid { display: grid; grid-template-columns: 1.4fr 1fr 1fr; gap: 10px; }
+@media (max-width: 760px) { .site-grid { grid-template-columns: 1fr; } }

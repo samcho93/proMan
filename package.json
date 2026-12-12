@@ -7,7 +7,10 @@
   "scripts": {
     "dev": "wrangler dev",
     "deploy": "wrangler deploy",
-    "bridge": "node bridge/bridge.js"
+    "bridge": "node bridge/bridge.js",
+    "dev:2": "wrangler dev -c wrangler.proman2.toml",
+    "deploy:2": "wrangler deploy -c wrangler.proman2.toml",
+    "bridge:2": "node bridge/bridge.js --config bridge/config-proman2.json"
   },
   "engines": {
     "node": ">=20"

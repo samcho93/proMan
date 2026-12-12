@@ -6,6 +6,7 @@
 //   - GitHub 한도 초과로 서버가 못 가져온 README도 이 컴퓨터에서 대신 가져옵니다.
 // 실행:  node bridge/bridge.js            (처음 실행 시 서버 주소·토큰을 물어보고 저장)
 //        node bridge/bridge.js --server https://... --token pmb_...
+//        node bridge/bridge.js --config bridge/config-proman2.json   (다른 사이트용 설정 파일, 동시에 여러 개 실행 가능)
 // ───────────────────────────────────────────────────────────────
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
@@ -17,7 +18,11 @@ import { parseGithubUrl, collectRepoData, GithubError } from '../worker/src/gith
 
 const VERSION = '2.2.0';
 const DIR = path.dirname(fileURLToPath(import.meta.url));
-const CONFIG_FILE = path.join(DIR, 'config.json');
+function argv(name) {
+  const i = process.argv.indexOf(`--${name}`);
+  return i > 0 ? process.argv[i + 1] : undefined;
+}
+const CONFIG_FILE = argv('config') ? path.resolve(argv('config')) : path.join(DIR, 'config.json');
 const WORK_DIR = path.join(os.tmpdir(), 'proman-claude-work'); // 빈 작업 폴더 (CLI가 파일을 건드리지 않도록)
 fs.mkdirSync(WORK_DIR, { recursive: true });
 

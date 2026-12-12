@@ -1,0 +1,27 @@
+# proman2: 같은 코드로 다른 과정을 따로 운영하는 두 번째 사이트 (데이터베이스도 따로)
+#   배포:  npx wrangler deploy -c wrangler.proman2.toml   (또는 npm run deploy:2)
+#   주소:  https://proman2.<계정>.workers.dev
+name = "proman2"
+main = "worker/src/index.js"
+compatibility_date = "2025-09-01"
+workers_dev = true
+
+[assets]
+directory = "./docs"
+binding = "ASSETS"
+run_worker_first = ["/api/*"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "proman2"
+database_id = "632141ad-8f24-4a0a-ab28-528f9f80d308"
+
+# 기본 표시값 (사이트 이름·기관·과정은 관리자 페이지 > 사이트 정보에서 바꿀 수 있음)
+[vars]
+TERM_STYLE = "half"          # 기수 표기: half = "26년 상반기 / 26년 하반기"
+SITE_TITLE = "프로젝트 갤러리"
+SITE_ORG = "분당융합기술교육원"
+COURSE_NAME = ""
+
+[observability]
+enabled = true

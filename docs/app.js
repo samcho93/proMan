@@ -72,7 +72,29 @@
   const esc = (s) =>
     String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
   const hostOf = (u) => { try { return new URL(u).hostname.replace(/^www\./, ''); } catch { return ''; } };
-  const cohortLabel = (y, t) => `${String(y).slice(-2)}년 ${t}기`;
+  // 사이트 정보 (서버의 /api/site.js 가 먼저 넣어 줌). termStyle: term = "26년 2기", half = "26년 하반기"
+  let site = Object.assign(
+    { title: 'AI응용SW과 프로젝트 갤러리', org: '분당융합기술교육원', course: 'AI응용소프트웨어과', termStyle: 'term' },
+    window.PROMAN_SITE || {},
+  );
+  const isHalf = () => site.termStyle === 'half';
+  const halfName = (t) => (Number(t) === 1 ? '상반기' : '하반기');
+  const cohortLabel = (y, t) => `${String(y).slice(-2)}년 ${isHalf() ? halfName(t) : `${t}기`}`;
+  const cohortFull = (y, t) => `${y}년 ${isHalf() ? halfName(t) : `${t}기`}`;
+  function applySite(next) {
+    if (next) site = Object.assign({}, site, next);
+    const who = [site.org, site.course].filter(Boolean).join(' ');
+    document.title = site.title;
+    const strong = document.querySelector('.brand-text strong');
+    const small = document.querySelector('.brand-text small');
+    if (strong) strong.textContent = site.title;
+    if (small) small.textContent = site.org || site.course || '';
+    const foot = document.querySelector('footer.footer');
+    if (foot) foot.textContent = `${who ? `${who} · ` : ''}학생 프로젝트 공유 공간`;
+    const meta = document.querySelector('meta[name=description]');
+    if (meta) meta.content = `${who} 기수별 프로젝트 등록·검색 갤러리`.trim();
+  }
+  applySite();
   const fmtDate = (iso) => {
     if (!iso) return '';
     const d = new Date(iso);
@@ -151,6 +173,11 @@
   async function checkHealth() {
     try {
       state.health = await api('/api/health');
+      if (state.health.site && JSON.stringify(state.health.site) !== JSON.stringify(site)) {
+        const styleChanged = state.health.site.termStyle !== site.termStyle;
+        applySite(state.health.site);
+        if (styleChanged && state.loaded) render();
+      }
       applyAccess(state.health.access);
     } catch {}
   }
@@ -1350,7 +1377,7 @@
     });
     return groups.map((g) => `
       <section class="cohort-group">
-        <h2 class="group-title"><span class="badge cohort">${cohortLabel(g.y, g.t)}</span><span>${g.y}년 ${g.t}기 프로젝트</span><span class="group-count">${g.items.length}개</span></h2>
+        <h2 class="group-title"><span class="badge cohort">${cohortLabel(g.y, g.t)}</span><span>${cohortFull(g.y, g.t)} 프로젝트</span><span class="group-count">${g.items.length}개</span></h2>
         <div class="rows">${g.items.map((p) => rowHtml(p, top)).join('')}</div>
       </section>`).join('');
   }
@@ -1887,6 +1914,16 @@
           <div class="inline"><code class="log" style="margin:0;flex:1">node bridge/bridge.js --server ${esc(server)} --token ••••</code><button class="btn sm" data-copy="${esc(tokenCmd)}">명령 복사</button></div>` : ''}
         </div>
       </section>
+      <section class="card panel" style="margin-bottom:14px" id="sitePanel">
+        <h3>사이트 정보 <span class="small muted">기수 표기: ${isHalf() ? '반기 (예: 26년 상반기)' : '기수 (예: 26년 1기)'}</span></h3>
+        <div class="site-grid">
+          <div><label class="field-label" for="siteTitle">사이트 이름</label><input class="input" id="siteTitle" maxlength="40" value="${esc(s.settings.site ? s.settings.site.title : site.title)}" /></div>
+          <div><label class="field-label" for="siteOrg">기관 이름</label><input class="input" id="siteOrg" maxlength="40" value="${esc(s.settings.site ? s.settings.site.org : site.org)}" placeholder="예) 분당융합기술교육원" /></div>
+          <div><label class="field-label" for="siteCourse">과정 이름</label><input class="input" id="siteCourse" maxlength="40" value="${esc(s.settings.site ? s.settings.site.course : site.course)}" placeholder="예) AI응용소프트웨어과" /></div>
+        </div>
+        <p class="small muted" style="margin:8px 0 0">상단 제목·브라우저 탭·아래쪽 안내문에 쓰이고, Claude 분석 요청에도 "○○ ○○과정의 조교" 로 들어갑니다.</p>
+        <div class="form-actions" style="margin-top:10px"><button class="btn sm primary" id="siteSave">사이트 정보 저장</button></div>
+      </section>
       ${accessPanelHtml(acc)}
       <section class="card panel" style="margin-bottom:14px">
         <h3>대문 화면 구성</h3>
@@ -1955,7 +1992,7 @@
             ${(() => { const y0 = new Date().getFullYear(); const ys = []; for (let y = y0 + 1; y >= y0 - 5; y--) ys.push(y); return ys.map((y) => `<option value="${y}" ${y === y0 ? 'selected' : ''}>${y}년</option>`).join(''); })()}
           </select>
           <select class="input" name="term" style="width:auto" aria-label="기수">
-            ${[1, 2, 3, 4].map((t) => `<option value="${t}">${t}기</option>`).join('')}
+            ${(isHalf() ? [1, 2] : [1, 2, 3, 4]).map((t) => `<option value="${t}">${isHalf() ? halfName(t) : `${t}기`}</option>`).join('')}
           </select>
           <button class="btn sm primary">기수 추가</button>
         </form>
@@ -1989,6 +2026,17 @@
 
     const reload = async () => { await loadProjects(); renderAdmin(app); };
     bindAccessPanel(acc, reload);
+    $$('#sitePanel input').forEach((el) => el.addEventListener('input', () => (state.adminDirty = true)));
+    $('#siteSave').onclick = async () => {
+      const next = { title: $('#siteTitle').value.trim(), org: $('#siteOrg').value.trim(), course: $('#siteCourse').value.trim() };
+      if (!next.title) return toast('사이트 이름을 입력하세요.', true);
+      try {
+        await api('/api/admin/settings', { method: 'PUT', admin: true, body: { site: next } });
+        state.adminDirty = false;
+        applySite(next);
+        toast('사이트 정보를 저장했습니다.');
+      } catch (err) { toast(err.message, true); }
+    };
     bindLogPanel();
     $('#admReload').onclick = reload;
     $('#admLogout').onclick = async () => {

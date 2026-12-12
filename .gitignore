@@ -3,6 +3,7 @@ data/
 .wrangler/
 .dev.vars
 bridge/config.json
+bridge/config-*.json
 *.log
 .env
 .claude/settings.local.json
