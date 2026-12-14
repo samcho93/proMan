@@ -4,7 +4,7 @@ import { parseGithubUrl, collectRepoData, GithubError } from './github.js';
 import { buildPrompt, parseResult, termLabel } from './prompt.js';
 import { hashPassword, verifyPassword, randomToken, safeEqual } from './crypto.js';
 
-const VERSION = '2.7.0';
+const VERSION = '2.8.0';
 const BRIDGE_ONLINE_MS = 45_000; // 브리지가 이 시간 안에 접속했으면 "연결됨"
 const BRIDGE_SEEN_WRITE_MS = 15_000; // 접속 시각 기록 간격 (D1 쓰기 절약)
 const LEASE_MS = 10 * 60_000; // 분석 작업 임대 시간 (브리지가 죽으면 다시 대기열로)
@@ -33,6 +33,8 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS pdf_uploads (upload_id TEXT PRIMARY KEY, project_id INTEGER NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, chunks INTEGER NOT NULL, created_at INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS pdf_chunks (upload_id TEXT NOT NULL, seq INTEGER NOT NULL, project_id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (upload_id, seq))`,
   `CREATE INDEX IF NOT EXISTS idx_pdf_project ON pdf_uploads(project_id, done)`,
+  // 기술·링크 공유 게시판
+  `CREATE TABLE IF NOT EXISTS shares (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, title TEXT NOT NULL, url TEXT, body TEXT, tags TEXT, pw_hash TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`,
   // 접속 기록
   `CREATE TABLE IF NOT EXISTS access_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, ip TEXT NOT NULL, country TEXT, kind TEXT NOT NULL, path TEXT, ua TEXT)`,
   `CREATE INDEX IF NOT EXISTS idx_access_at ON access_log(at)`,
@@ -366,6 +368,7 @@ route('GET', '/api/projects', async (req, env, _, ip, ctx) => {
     projects: results.map((r) => ({ ...toProject(r), liked: mine.has(r.id) })),
     cohorts: await listCohorts(env),
     display: { columns: await listColumns(env) },
+    latestShares: await latestShares(env, 2),
   });
 });
 
@@ -451,6 +454,101 @@ route('DELETE', '/api/projects/(\\d+)', async (req, env, [idStr], ip) => {
     env.DB.prepare('DELETE FROM pdf_chunks WHERE project_id = ?').bind(id),
     env.DB.prepare('DELETE FROM pdf_uploads WHERE project_id = ?').bind(id),
   ]);
+  return json({ ok: true });
+});
+
+// ───────────────── 기술·링크 공유 ─────────────────
+// 학생이 프로젝트를 하며 알게 된 기술·자료 링크를 올리는 게시판. 등록 즉시 공개, 수정·삭제는 비밀번호(또는 관리자).
+const SHARE_COLS = 'id, name, title, url, body, tags, created_at, updated_at';
+function toShare(r) {
+  let tags = [];
+  try { tags = JSON.parse(r.tags || '[]'); } catch {}
+  return { id: r.id, name: r.name, title: r.title, url: r.url || null, body: r.body || '', tags, createdAt: r.created_at, updatedAt: r.updated_at };
+}
+async function latestShares(env, n) {
+  const { results } = await env.DB.prepare(`SELECT ${SHARE_COLS} FROM shares ORDER BY id DESC LIMIT ?`).bind(n).all();
+  return results.map(toShare);
+}
+function shareUrl(v) {
+  const s = str(v, 500);
+  if (!s) return { url: null };
+  let u;
+  try { u = new URL(/^https?:\/\//i.test(s) ? s : `https://${s}`); } catch { return { error: '링크 주소가 올바르지 않습니다.' }; }
+  const h = u.hostname.toLowerCase();
+  if (!/^https?:$/.test(u.protocol) || !h.includes('.') || h === 'localhost' || h.endsWith('.localhost') || h.endsWith('.local') || /^[\d.]+$/.test(h) || h.includes(':'))
+    return { error: '누구나 열 수 있는 공개 웹 주소(https://...)만 올릴 수 있습니다.' };
+  return { url: u.toString() };
+}
+function validateShare(b, { requirePassword }) {
+  const name = str(b.name, 30);
+  const title = str(b.title, 80);
+  const body = str(b.body, 2000);
+  const tags = [...new Set((Array.isArray(b.tags) ? b.tags : String(b.tags || '').split(/[,#]/))
+    .map((t) => String(t).trim().replace(/\s+/g, ' ').slice(0, 20)).filter(Boolean))].slice(0, 5);
+  const u = shareUrl(b.url);
+  const password = typeof b.password === 'string' ? b.password : typeof b.newPassword === 'string' ? b.newPassword : '';
+  if (!name) return { error: '등록명(이름 또는 별명)을 입력하세요.' };
+  if (!title) return { error: '제목을 입력하세요.' };
+  if (u.error) return { error: u.error };
+  if (!u.url && !body) return { error: '링크나 설명 중 하나는 입력하세요.' };
+  if ((requirePassword || password) && (password.length < 4 || password.length > 64)) return { error: '비밀번호는 4~64자로 입력하세요.' };
+  return { name, title, body, tags, url: u.url, password };
+}
+async function authorizeShare(req, env, row, pw) {
+  if (await isAdmin(req, env)) return true;
+  return verifyPassword(typeof pw === 'string' ? pw : '', row.pw_hash);
+}
+
+route('GET', '/api/shares', async (req, env) => {
+  const { results } = await env.DB.prepare(`SELECT ${SHARE_COLS} FROM shares ORDER BY id DESC LIMIT 1000`).all();
+  return json({ shares: results.map(toShare) });
+});
+
+route('POST', '/api/shares', async (req, env, _, ip) => {
+  if (!rateLimit('share:' + ip, 10, 10 * 60_000)) return fail(429, '등록 요청이 너무 많습니다. 잠시 후 다시 시도하세요.');
+  const v = validateShare(await body(req), { requirePassword: true });
+  if (v.error) return fail(400, v.error);
+  const t = nowIso();
+  const r = await env.DB.prepare('INSERT INTO shares(name, title, url, body, tags, pw_hash, created_at, updated_at) VALUES(?, ?, ?, ?, ?, ?, ?, ?)')
+    .bind(v.name, v.title, v.url, v.body, JSON.stringify(v.tags), await hashPassword(v.password), t, t)
+    .run();
+  const row = await env.DB.prepare(`SELECT ${SHARE_COLS} FROM shares WHERE id = ?`).bind(r.meta.last_row_id).first();
+  return json({ share: toShare(row) }, 201);
+});
+
+route('PUT', '/api/shares/(\\d+)', async (req, env, [idStr], ip) => {
+  if (!rateLimit('pw:' + ip, 20, 10 * 60_000)) return fail(429, '시도가 너무 많습니다. 잠시 후 다시 시도하세요.');
+  const id = Number(idStr);
+  const row = await env.DB.prepare('SELECT * FROM shares WHERE id = ?').bind(id).first();
+  if (!row) return fail(404, '글을 찾을 수 없습니다.');
+  const b = await body(req);
+  if (!(await authorizeShare(req, env, row, b.currentPassword))) return fail(403, '비밀번호가 일치하지 않습니다.');
+  const v = validateShare({ ...b, password: undefined }, { requirePassword: false });
+  if (v.error) return fail(400, v.error);
+  const pw = v.password ? await hashPassword(v.password) : row.pw_hash;
+  await env.DB.prepare('UPDATE shares SET name=?, title=?, url=?, body=?, tags=?, pw_hash=?, updated_at=? WHERE id=?')
+    .bind(v.name, v.title, v.url, v.body, JSON.stringify(v.tags), pw, nowIso(), id)
+    .run();
+  return json({ share: toShare(await env.DB.prepare(`SELECT ${SHARE_COLS} FROM shares WHERE id = ?`).bind(id).first()) });
+});
+
+route('POST', '/api/shares/(\\d+)/verify', async (req, env, [idStr], ip) => {
+  if (!rateLimit('pw:' + ip, 20, 10 * 60_000)) return fail(429, '시도가 너무 많습니다. 잠시 후 다시 시도하세요.');
+  const row = await env.DB.prepare('SELECT pw_hash FROM shares WHERE id = ?').bind(Number(idStr)).first();
+  if (!row) return fail(404, '글을 찾을 수 없습니다.');
+  const b = await body(req);
+  if (!(await authorizeShare(req, env, row, b.password))) return fail(403, '비밀번호가 일치하지 않습니다.');
+  return json({ ok: true });
+});
+
+route('DELETE', '/api/shares/(\\d+)', async (req, env, [idStr], ip) => {
+  if (!rateLimit('pw:' + ip, 20, 10 * 60_000)) return fail(429, '시도가 너무 많습니다. 잠시 후 다시 시도하세요.');
+  const id = Number(idStr);
+  const row = await env.DB.prepare('SELECT pw_hash FROM shares WHERE id = ?').bind(id).first();
+  if (!row) return fail(404, '글을 찾을 수 없습니다.');
+  const b = await body(req);
+  if (!(await authorizeShare(req, env, row, b.password))) return fail(403, '비밀번호가 일치하지 않습니다.');
+  await env.DB.prepare('DELETE FROM shares WHERE id = ?').bind(id).run();
   return json({ ok: true });
 });
 

@@ -208,6 +208,7 @@
     if (r.path === 'pdf' && r.id) return renderPdf(app, Number(r.id));
     if (r.path === 'register') return renderRegister(app);
     if (r.path === 'admin') return renderAdmin(app);
+    if (r.path === 'shares') return renderShares(app);
     renderList(app);
     if (r.path === 'p' && r.id) openDetail(Number(r.id), false);
   }
@@ -1106,6 +1107,7 @@
       state.projects = d.projects || [];
       state.cohorts = d.cohorts || [];
       if (d.display && d.display.columns) state.columns = d.display.columns;
+      if (d.latestShares) state.latestShares = d.latestShares;
       state.loaded = true;
     } catch (e) {
       if (!(e instanceof ServerDownError)) toast(e.message, true);
@@ -1354,7 +1356,8 @@
         </ol>
         <p class="stats-hint">${by === 'likes' ? '막대를 누르면 그 프로젝트를 엽니다.' : `막대를 누르면 그 사람의 프로젝트만 보여 줍니다.${q ? ' 다시 누르면 해제됩니다.' : ''}`}</p>`
         : `<p class="stats-empty">${by === 'likes' ? '아직 좋아요를 받은 프로젝트가 없습니다.' : '표시할 프로젝트가 없습니다.'}</p>`}
-      </div>`;
+      </div>
+      ${latestSharesHtml()}`;
     $$('[data-by]', el).forEach((b) => (b.onclick = () => { state.statsBy = b.dataset.by; drawStats(); }));
     $$('.bar-row', el).forEach((b) => (b.onclick = () => {
       if (b.dataset.kind === 'project') return openDetail(Number(b.dataset.key));
@@ -1365,6 +1368,161 @@
       drawRows();
     }));
   }
+
+  // ───────── 기술·링크 공유 ─────────
+  const dayStr = (iso) => { const d = new Date(iso); return `${d.getFullYear()}.${String(d.getMonth() + 1).padStart(2, '0')}.${String(d.getDate()).padStart(2, '0')}`; };
+  const isNew = (iso) => Date.now() - new Date(iso).getTime() < 3 * 86400000;
+
+  // 대문 랭킹 아래: 새로 공개된 기술·링크 2개
+  function latestSharesHtml() {
+    const list = (state.latestShares || []).slice(0, 2);
+    return `
+      <div class="card share-mini">
+        <div class="stats-head"><h3>새로 공유된 기술·링크</h3><a class="small" href="#/shares">전체 보기 →</a></div>
+        ${list.length ? `<ul class="share-mini-list">${list.map((s) => `
+          <li>
+            <a class="share-mini-title" href="${s.url ? esc(s.url) : '#/shares'}" ${s.url ? 'target="_blank" rel="noopener noreferrer"' : ''}>${isNew(s.createdAt) ? '<span class="badge ok">NEW</span> ' : ''}${esc(s.title)}</a>
+            ${s.body ? `<p class="share-mini-body">${esc(s.body)}</p>` : ''}
+            <div class="share-mini-meta">${esc(s.name)} · ${dayStr(s.createdAt)}${s.url ? ` · ${esc(hostOf(s.url))}` : ''}</div>
+          </li>`).join('')}</ul>`
+        : `<p class="stats-empty">아직 공유된 글이 없습니다. <a href="#/shares">첫 글 올리기</a></p>`}
+      </div>`;
+  }
+
+  async function renderShares(app) {
+    app.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">기술·링크 공유</h1>
+          <p class="page-sub">프로젝트를 하며 알게 된 기술, 도움이 된 자료·강의·도구 링크를 함께 나눠요.</p>
+        </div>
+        <button class="btn primary" id="shareNew">+ 공유하기</button>
+      </div>
+      <div class="card toolbar share-toolbar">
+        <input class="input" id="shareQ" type="search" placeholder="제목·설명·태그·이름 검색" value="${esc(state.shareQ || '')}" />
+      </div>
+      <div id="shareTags" class="chips" style="margin:10px 0"></div>
+      <div id="shareList"><div class="empty"><span class="spinner"></span> 불러오는 중…</div></div>`;
+    $('#shareNew').onclick = () => shareForm();
+    $('#shareQ').addEventListener('input', debounce((e) => { state.shareQ = e.target.value; drawShares(); }, 150));
+    try {
+      const d = await api('/api/shares');
+      state.shares = d.shares || [];
+      state.latestShares = state.shares.slice(0, 2);
+    } catch (e) {
+      if (!(e instanceof ServerDownError)) $('#shareList').innerHTML = `<div class="alert error">${esc(e.message)}</div>`;
+      return;
+    }
+    if (route().path === 'shares') drawShares();
+  }
+
+  function drawShares() {
+    const box = $('#shareList');
+    if (!box) return;
+    const all = state.shares || [];
+    const tagCount = new Map();
+    all.forEach((s) => s.tags.forEach((t) => tagCount.set(t, (tagCount.get(t) || 0) + 1)));
+    const tags = [...tagCount.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0], 'ko')).slice(0, 20);
+    const cur = state.shareTag || '';
+    $('#shareTags').innerHTML = tags.length ? `<button class="chip ${!cur ? 'active' : ''}" data-stag="">전체</button>` +
+      tags.map(([t, n]) => `<button class="chip ${cur === t ? 'active' : ''}" data-stag="${esc(t)}">#${esc(t)} <span class="muted">${n}</span></button>`).join('') : '';
+    $$('[data-stag]').forEach((b) => (b.onclick = () => { state.shareTag = b.dataset.stag; drawShares(); }));
+    const q = (state.shareQ || '').trim().toLowerCase();
+    const list = all.filter((s) => (!cur || s.tags.includes(cur)) &&
+      (!q || [s.title, s.body, s.name, s.url || '', ...s.tags].join(' ').toLowerCase().includes(q)));
+    if (!all.length) {
+      box.innerHTML = `<div class="card empty">아직 공유된 글이 없습니다.<br><br><button class="btn primary" id="shareFirst">첫 글 올리기</button></div>`;
+      $('#shareFirst').onclick = () => shareForm();
+      return;
+    }
+    box.innerHTML = list.length ? `<div class="share-grid">${list.map((s) => `
+      <article class="card share-card">
+        <div class="share-top">
+          ${isNew(s.createdAt) ? '<span class="badge ok">NEW</span>' : ''}
+          <h3 class="share-title">${s.url ? `<a href="${esc(s.url)}" target="_blank" rel="noopener noreferrer">${esc(s.title)}</a>` : esc(s.title)}</h3>
+        </div>
+        ${s.url ? `<a class="share-link" href="${esc(s.url)}" target="_blank" rel="noopener noreferrer" title="${esc(s.url)}">🔗 ${esc(hostOf(s.url))}</a>` : ''}
+        ${s.body ? `<p class="share-body">${esc(s.body)}</p>` : ''}
+        ${s.tags.length ? `<div class="share-tags">${s.tags.map((t) => `<button class="badge" data-stag2="${esc(t)}">#${esc(t)}</button>`).join('')}</div>` : ''}
+        <div class="share-foot">
+          <span class="muted small">${esc(s.name)} · ${dayStr(s.createdAt)}${s.updatedAt !== s.createdAt ? ' (수정됨)' : ''}</span>
+          <span><button class="btn sm" data-sedit="${s.id}">수정</button><button class="btn sm" data-sdel="${s.id}">삭제</button></span>
+        </div>
+      </article>`).join('')}</div>` : `<div class="card empty">조건에 맞는 글이 없습니다.</div>`;
+    $$('[data-stag2]', box).forEach((b) => (b.onclick = () => { state.shareTag = b.dataset.stag2; drawShares(); }));
+    $$('[data-sedit]', box).forEach((b) => (b.onclick = () => shareForm(all.find((s) => s.id === Number(b.dataset.sedit)))));
+    $$('[data-sdel]', box).forEach((b) => (b.onclick = () => shareDelete(all.find((s) => s.id === Number(b.dataset.sdel)))));
+  }
+
+  function shareForm(s) {
+    const admin = !!state.adminToken;
+    openModal(`
+      <div class="detail-head"><button class="close" data-close aria-label="닫기">×</button><h2 style="margin:0">${s ? '공유 글 수정' : '기술·링크 공유하기'}</h2></div>
+      <form id="shareForm" class="share-form">
+        <div><label class="field-label" for="sTitle">제목</label>
+          <input class="input" id="sTitle" maxlength="80" required value="${esc(s ? s.title : '')}" placeholder="예) React 상태관리 정리 / 무료 아이콘 사이트" /></div>
+        <div><label class="field-label" for="sUrl">링크 (선택)</label>
+          <input class="input" id="sUrl" type="url" inputmode="url" maxlength="500" value="${esc(s && s.url ? s.url : '')}" placeholder="https://..." /></div>
+        <div><label class="field-label" for="sBody">설명 (링크가 없으면 필수)</label>
+          <textarea class="input" id="sBody" rows="5" maxlength="2000" placeholder="어떤 기술·자료인지, 어디에 도움이 됐는지 적어 주세요.">${esc(s ? s.body : '')}</textarea></div>
+        <div><label class="field-label" for="sTags">태그 (쉼표로 구분, 최대 5개)</label>
+          <input class="input" id="sTags" maxlength="120" value="${esc(s ? s.tags.join(', ') : '')}" placeholder="예) React, 배포, 무료" /></div>
+        <div class="two">
+          <div><label class="field-label" for="sName">등록명</label>
+            <input class="input" id="sName" maxlength="30" required value="${esc(s ? s.name : (lsGetName() || ''))}" placeholder="이름 또는 별명" /></div>
+          <div><label class="field-label" for="sPw">${s ? '새 비밀번호 (바꿀 때만)' : '비밀번호 (수정·삭제용)'}</label>
+            <input class="input" id="sPw" type="password" autocomplete="new-password" minlength="4" maxlength="64" ${s ? '' : 'required'} /></div>
+        </div>
+        ${s && !admin ? `<div><label class="field-label" for="sCur">현재 비밀번호</label><input class="input" id="sCur" type="password" autocomplete="current-password" required /></div>` : ''}
+        <p class="small muted" style="margin:0">올린 글은 바로 모두에게 공개됩니다. 개인정보나 로그인이 필요한 주소는 올리지 마세요.</p>
+        <div class="form-actions"><button type="button" class="btn" data-close>취소</button><button class="btn primary" id="sSave">${s ? '저장' : '공유하기'}</button></div>
+      </form>`, true);
+    $('#shareForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const v = { title: $('#sTitle').value.trim(), url: $('#sUrl').value.trim(), body: $('#sBody').value.trim(), tags: $('#sTags').value, name: $('#sName').value.trim() };
+      if (!v.url && !v.body) return toast('링크나 설명 중 하나는 입력하세요.', true);
+      const pw = $('#sPw').value;
+      $('#sSave').disabled = true;
+      try {
+        if (s) {
+          await api(`/api/shares/${s.id}`, { method: 'PUT', admin, body: { ...v, newPassword: pw || undefined, currentPassword: $('#sCur') ? $('#sCur').value : undefined } });
+          toast('수정했습니다.');
+        } else {
+          await api('/api/shares', { method: 'POST', body: { ...v, password: pw } });
+          toast('공유했습니다. 모두에게 공개되었습니다.');
+        }
+        lsSetName(v.name);
+        closeModal();
+        if (route().path === 'shares') renderShares($('#app'));
+        else location.hash = '#/shares';
+      } catch (err) {
+        toast(err.message, true);
+        $('#sSave').disabled = false;
+      }
+    };
+  }
+
+  function shareDelete(s) {
+    const admin = !!state.adminToken;
+    openModal(`
+      <div class="detail-head"><button class="close" data-close aria-label="닫기">×</button><h2 style="margin:0">글 삭제</h2></div>
+      <form id="sDelForm" class="share-form">
+        <p style="margin:0">"<b>${esc(s.title)}</b>" 글을 삭제합니다. 되돌릴 수 없습니다.</p>
+        ${admin ? '<p class="small muted" style="margin:0">관리자로 로그인되어 있어 비밀번호 없이 삭제합니다.</p>' : '<div><label class="field-label" for="sDelPw">비밀번호</label><input class="input" id="sDelPw" type="password" autocomplete="current-password" required /></div>'}
+        <div class="form-actions"><button type="button" class="btn" data-close>취소</button><button class="btn danger" id="sDelGo">삭제</button></div>
+      </form>`, true);
+    $('#sDelForm').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api(`/api/shares/${s.id}`, { method: 'DELETE', admin, body: { password: $('#sDelPw') ? $('#sDelPw').value : '' } });
+        toast('삭제했습니다.');
+        closeModal();
+        renderShares($('#app'));
+      } catch (err) { toast(err.message, true); }
+    };
+  }
+  function lsGetName() { try { return localStorage.getItem('proman.shareName') || ''; } catch { return ''; } }
+  function lsSetName(n) { try { localStorage.setItem('proman.shareName', n); } catch {} }
 
   // 기수순 정렬: 기수마다 제목을 달아 묶어서 보여 줌
   function cohortGroups(list, top) {
