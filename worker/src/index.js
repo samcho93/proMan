@@ -4,7 +4,7 @@ import { parseGithubUrl, collectRepoData, GithubError } from './github.js';
 import { buildPrompt, parseResult, termLabel } from './prompt.js';
 import { hashPassword, verifyPassword, randomToken, safeEqual } from './crypto.js';
 
-const VERSION = '2.8.0';
+const VERSION = '2.9.0';
 const BRIDGE_ONLINE_MS = 45_000; // 브리지가 이 시간 안에 접속했으면 "연결됨"
 const BRIDGE_SEEN_WRITE_MS = 15_000; // 접속 시각 기록 간격 (D1 쓰기 절약)
 const LEASE_MS = 10 * 60_000; // 분석 작업 임대 시간 (브리지가 죽으면 다시 대기열로)
@@ -29,6 +29,10 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS cohorts (year INTEGER NOT NULL, term INTEGER NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (year, term))`,
   `CREATE TABLE IF NOT EXISTS likes (project_id INTEGER NOT NULL, voter TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY (project_id, voter))`,
   `CREATE INDEX IF NOT EXISTS idx_projects_queue ON projects(analysis_status, queued_at)`,
+  // D1 읽기 한도 절약용 색인 (전체 표를 훑지 않도록)
+  `CREATE INDEX IF NOT EXISTS idx_likes_voter ON likes(voter)`,
+  `CREATE INDEX IF NOT EXISTS idx_projects_fetch ON projects(needs_fetch)`,
+  `CREATE INDEX IF NOT EXISTS idx_projects_cohort ON projects(cohort_year, cohort_term)`,
   // PDF: R2 없이 D1에 1MB씩 base64로 나눠 저장 (upload_id 단위로 올린 뒤 done=1 로 교체)
   `CREATE TABLE IF NOT EXISTS pdf_uploads (upload_id TEXT PRIMARY KEY, project_id INTEGER NOT NULL, name TEXT NOT NULL, size INTEGER NOT NULL, chunks INTEGER NOT NULL, created_at INTEGER NOT NULL, done INTEGER NOT NULL DEFAULT 0)`,
   `CREATE TABLE IF NOT EXISTS pdf_chunks (upload_id TEXT NOT NULL, seq INTEGER NOT NULL, project_id INTEGER NOT NULL, data TEXT NOT NULL, PRIMARY KEY (upload_id, seq))`,
@@ -351,6 +355,7 @@ route('GET', '/api/health', async (req, env, _, ip) => {
     bridge: { online: b.online, claude: !!b.claudeAvailable, lastSeen: b.lastSeen },
     access: await accessInfo(req, env, ip),
     site: await siteInfo(env),
+    dataVer: await getSetting(env, 'data_ver', '0'),
   });
 });
 
@@ -364,9 +369,13 @@ route('GET', '/api/projects', async (req, env, _, ip, ctx) => {
   ctx.waitUntil(logAccess(env, req, ip, 'visit', '/', 10 * 60_000));
   const { results } = await env.DB.prepare(`SELECT ${LIST_COLS} FROM projects ORDER BY id DESC`).all();
   const mine = await likedIds(env, req);
+  const per = new Map();
+  for (const r of results) per.set(`${r.cohort_year}-${r.cohort_term}`, (per.get(`${r.cohort_year}-${r.cohort_term}`) || 0) + 1);
+  const { results: cs } = await env.DB.prepare('SELECT year, term FROM cohorts ORDER BY year DESC, term DESC').all();
   return json({
+    dataVer: await getSetting(env, 'data_ver', '0'),
     projects: results.map((r) => ({ ...toProject(r), liked: mine.has(r.id) })),
-    cohorts: await listCohorts(env),
+    cohorts: cs.map((c) => ({ year: c.year, term: c.term, count: per.get(`${c.year}-${c.term}`) || 0 })),
     display: { columns: await listColumns(env) },
     latestShares: await latestShares(env, 2),
   });
@@ -1193,6 +1202,14 @@ route('DELETE', '/api/admin/access-log', async (req, env) => {
 });
 
 
+// ───────── 변경 표시 ─────────
+// 브라우저는 /api/health 의 dataVer 만 보고, 바뀌었을 때만 목록 전체를 다시 받는다 (D1 읽기 절약).
+// 화면 내용이 안 바뀌는 쓰기 요청은 제외.
+const NO_BUMP = /^\/api\/(access|admin\/(login|logout|access|bridge|password)|bridge\/(claim|bye)|pdf-uploads\/[a-f0-9]+\/\d+$|projects\/\d+\/verify|shares\/\d+\/verify)/;
+async function bumpDataVer(env) {
+  try { await setSetting(env, 'data_ver', String(Date.now())); } catch {}
+}
+
 // ───────────────── 진입점 ─────────────────
 export default {
   async fetch(req, env, ctx) {
@@ -1210,7 +1227,11 @@ export default {
       for (const r of routes) {
         if (r.method !== req.method) continue;
         const m = url.pathname.match(r.re);
-        if (m) return await r.handler(req, env, m.slice(1), ip, ctx);
+        if (m) {
+          const res = await r.handler(req, env, m.slice(1), ip, ctx);
+          if (req.method !== 'GET' && res.status < 400 && !NO_BUMP.test(url.pathname)) ctx.waitUntil(bumpDataVer(env));
+          return res;
+        }
       }
       return fail(404, '없는 API 입니다.');
     } catch (e) {

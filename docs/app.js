@@ -1107,6 +1107,7 @@
       state.projects = d.projects || [];
       state.cohorts = d.cohorts || [];
       if (d.display && d.display.columns) state.columns = d.display.columns;
+      if (d.dataVer) state.dataVer = d.dataVer;
       if (d.latestShares) state.latestShares = d.latestShares;
       state.loaded = true;
     } catch (e) {
@@ -2352,16 +2353,27 @@
     render();
   }
 
-  // 주기적 상태 확인: 서버가 꺼지면 안내, 다시 켜지면 자동 복구
+  // 주기적 상태 확인: 서버가 꺼지면 안내, 다시 켜지면 자동 복구.
+  // 목록은 서버의 변경 표시(dataVer)가 바뀌었을 때만 다시 받는다 (Cloudflare D1 일일 읽기 한도 절약).
+  // 30분 넘게 아무 조작이 없으면 확인 간격을 5분으로 늘린다 (켜 두기만 한 화면).
+  let lastUse = Date.now();
+  ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach((ev) => addEventListener(ev, () => (lastUse = Date.now()), { passive: true }));
+  let lastTick = Date.now();
   setInterval(async () => {
     if (document.hidden) return;
+    const idle = Date.now() - lastUse > 30 * 60_000;
+    if (Date.now() - lastTick < (idle ? 5 * 60_000 : 30_000)) return;
+    lastTick = Date.now();
     await checkHealth();
-    if (state.server === 'ok' && route().path === 'list' && $('#modal').hidden) {
+    const ver = state.health && state.health.dataVer;
+    if (state.server === 'ok' && route().path === 'list' && $('#modal').hidden && ver && ver !== state.dataVer) {
       const before = JSON.stringify(state.projects);
       await loadProjects();
+      state.dataVer = ver;
       if (JSON.stringify(state.projects) !== before) renderList($('#app'));
     }
-  }, 10000);
+  }, 5000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) lastUse = Date.now(); });
 
   boot();
 })();
